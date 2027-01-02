@@ -22,6 +22,8 @@ credentials and private data.
 - **`record --seed` and `verify --replay` really call tools**, side effects included. `--replay`
   repeats the calls that are stored in the contract, so check a contract from somebody else before
   you replay it.
-- **Contracts can hold recorded responses**, exactly as the server sent them, along with the
-  arguments of the calls. Check them for private data and credentials before you commit or share
-  them.
+- **Contracts can hold recorded responses**, along with the arguments of the calls. `record` masks
+  [common secrets](docs/reference.md#masking-secrets) before it saves them, but that can miss things,
+  and it does not look for other private data such as names and addresses. Check contracts for
+  private data and credentials before you commit or share them. Versions up to 0.2.6 save everything
+  exactly as the server sent it.

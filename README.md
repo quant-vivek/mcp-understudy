@@ -272,8 +272,10 @@ calls:
 mcp-understudy record --seed seed.yaml python server.py
 ```
 
-**These calls really run**, and the responses are saved as they are, so check them for private data
-before you commit the file. See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files).
+**These calls really run**, and the responses are saved. Passwords, API keys and other common secrets
+are masked first. Masking can miss things, so check the file for private data before you commit it.
+See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files) and
+[masking secrets](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#masking-secrets).
 
 To test a failure that is hard to cause, such as a second page that times out, add the response to the
 contract yourself. With `delaySeconds` the mock waits before it answers, so you can also test that

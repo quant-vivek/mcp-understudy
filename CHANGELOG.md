@@ -5,6 +5,20 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `record --seed` masks passwords, API keys and other common secrets in the responses before it saves
+  them, and says how many. `--redact` and `--redact-pattern` add fields and patterns of your own, and
+  `--no-redact` turns off the built-in rules. Masking can miss things, so still check the file. See
+  [masking secrets](docs/reference.md#masking-secrets).
+- `mcp_understudy.redact` does the same for use as a library.
+
+### Changed
+
+- `record --seed` leaves out a call that has a secret in its arguments, since the mock could not
+  recognise it with a masked one. It says so and exits with 1. Use `--no-redact` to save such a call
+  as it is.
+
 ## [0.2.6] - 2027-01-01
 
 The log of the mock shows what happened to delayed calls, as a user asked. Contracts recorded with

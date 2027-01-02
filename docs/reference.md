@@ -2,7 +2,7 @@
 
 The details behind the [README](../README.md).
 
-- [Record](#record) and [seed files](#seed-files)
+- [Record](#record), [seed files](#seed-files) and [masking secrets](#masking-secrets)
 - [Mock](#mock), and [samples written by hand](#samples-written-by-hand)
 - [Verify](#verify), its [exit codes](#exit-codes), [the report](#reading-the-report) and [`--replay`](#replaying-sample-calls)
 - [What counts as drift](#what-counts-as-drift) and [changed descriptions](#changed-descriptions)
@@ -51,13 +51,58 @@ calls:
 - **The calls really run**, in this order, and again with each `verify --replay`. Leave out anything
   with side effects you do not want.
 - Choose calls that always give the same answer, or the contract changes with every recording.
-- Responses are saved as they are, including their `_meta`. Check them for private data before you
-  commit the file.
+- Responses are saved including their `_meta`, with [common secrets masked](#masking-secrets). Check
+  them for private data before you commit the file.
 - A call that the tool reports as failed is saved too, so you can test how your agent copes.
 - A call that gets no usable answer, such as a protocol error or a timeout, cannot be saved. `record`
   leaves it out, says so, saves everything else and exits with 1. You can
   [write such a sample by hand](#samples-written-by-hand).
 - Recording again without `--seed` drops the saved responses.
+
+### Masking secrets
+
+`record --seed` masks common secrets in the responses before it writes the file, and says how many
+it found:
+
+```text
+Masked 3 value(s): password (2), GitHub token (1). Masking can miss secrets, so check the file before you share it.
+```
+
+**Masking can miss things, so you still have to check the file.** It knows only these:
+
+- **Fields by name:** `password`, `passwd`, `secret`, `client_secret`, `api_key`, `access_token`,
+  `refresh_token`, `id_token`, `private_key`, `authorization`, `cookie` and `set_cookie`. Case, `_` and
+  `-` do not matter, so `apiKey` counts too. The rest of the name does: `db_password` is not masked.
+- **Tokens by format, in any text:** GitHub tokens, keys that start with `sk-` (OpenAI, Anthropic and
+  others), AWS access key IDs, Google API keys, Stripe keys, Slack tokens, JWTs, `Bearer` followed by a
+  token, and private keys in PEM format.
+
+Other text is not understood. In a sentence like "the password is hunter2", only the formats above
+and your own patterns are found. Add what your server returns:
+
+```bash
+mcp-understudy record --seed seed.yaml --redact db_password --redact-pattern "CUST-[0-9]+" python server.py
+```
+
+- `--redact` adds the name of a field, and `--redact-pattern` a
+  [Python regular expression](https://docs.python.org/3/library/re.html#regular-expression-syntax).
+  Both can be repeated. A pattern is applied to each text and number by itself, and everything it
+  matches is masked. Some patterns take forever on some texts. If `record` hangs, stop it with Ctrl-C:
+  nothing is saved then.
+- `--no-redact` turns off the built-in names and formats. Your own still apply.
+- Masked text becomes `[redacted]`, numbers become 0 and booleans `false`. In a field that is masked by
+  name, this goes for everything inside it. Types and fields stay the same, so
+  [`verify --replay`](#replaying-sample-calls) sees no drift.
+- Structured content, text, `_meta` and the text of embedded resources are masked. If a text is JSON,
+  or has one JSON value on each line, the fields in it are masked too. Images, audio and other binary
+  data are saved as they are, and so is what the server declares, such as the descriptions of tools.
+- `token`, `next_token`, `cursor` and `session_id` are not masked, because agents pass them on to the
+  next call, which would not match in the mock. Mask them with `--redact` if they are secret.
+- A call with a secret in its arguments still runs, but is left out of the file, because the mock could
+  not recognise it. So is a call whose result has a secret as the name of a field. `record` names the
+  tool and the kind of secret, and exits with 1.
+- A masked value can break a rule in the tool's output schema, such as a `pattern`. `record` tells you,
+  because some clients refuse such a result. Put a harmless value that fits into the file by hand.
 
 ## Mock
 
@@ -385,6 +430,24 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+`record_contract` also takes `calls`, and returns the responses as the server sent them. Mask them
+before you save the contract:
+
+```python
+from mcp_understudy.redact import Masked, Redactor
+
+redactor = Redactor(names=["db_password"], patterns=[r"CUST-[0-9]+"])
+samples = []
+for sample in contract.samples:
+    result = redactor.redact(sample, sample.response)
+    if isinstance(result, Masked):  # Otherwise the call has to be left out.
+        samples.append(sample.model_copy(update={"response": result.response}))
+contract = contract.model_copy(update={"samples": samples})
+```
+
+`result.found` says how many values each rule masked. For a call that has to be left out, the result
+is a `Withheld`, and `result.where` says where the secret is.
 
 To repeat the sample calls as well, use `replay_contract` from `mcp_understudy.recorder` and
 `diff_replay` from `mcp_understudy.replay`.

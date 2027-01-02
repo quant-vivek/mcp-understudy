@@ -19,7 +19,14 @@ from jsonschema import Draft202012Validator
 from conftest import http_mock
 from helpers import EXAMPLE, INTEGER, MCP_UNDERSTUDY, NULL, STRING, contract, obj, tool
 from mcp_understudy import _sdk, diff_contracts, load_contract, save_contract
-from mcp_understudy.mocker import SYNTHETIC_KEY, MockError, MockServer, SynthesisError, synthesize
+from mcp_understudy.mocker import (
+    SYNTHETIC_KEY,
+    MockError,
+    MockServer,
+    SynthesisError,
+    fits_schema,
+    synthesize,
+)
 from mcp_understudy.models import ToolCall
 from mcp_understudy.recorder import HttpTarget, StdioTarget, Target, record_contract
 
@@ -663,3 +670,15 @@ async def test_langgraph_agent_runs_against_the_mock(transport: str, http_mock_u
     state = {"messages": [messages.AIMessage("", tool_calls=[request])]}
     answer = (await graph.compile().ainvoke(state))["messages"][-1]
     assert "London, GB" in str(answer.content)
+
+
+@pytest.mark.parametrize(
+    ("schema", "value", "expected"),
+    [
+        ({"type": "string"}, "x", True),
+        ({"type": "string"}, 1, False),
+        ({"type": "nonsense"}, 1, True),  # A schema that cannot be used rules nothing out.
+    ],
+)
+def test_whether_a_value_fits_a_schema(schema: dict[str, Any], value: Any, expected: bool) -> None:
+    assert fits_schema(schema, value) is expected
