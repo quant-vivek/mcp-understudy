@@ -363,6 +363,7 @@ def test_json_for_an_unchanged_server(recorded: Path) -> None:
         "failed": False,
         "exitCode": 0,
         "counts": {"breaking": 0, "warning": 0, "info": 0},
+        "replay": None,
         "changes": [],
     }
 
@@ -505,6 +506,56 @@ def test_replay_without_samples_says_so(recorded: Path) -> None:
 def test_replay_of_an_unreachable_server(two_forecasts: Path) -> None:
     result = run("verify", "--replay", "-c", two_forecasts, sys.executable, "-c", "pass")
     assert result.exit_code == 2, result.output
+
+
+@pytest.fixture
+def mixed_samples(tmp_path: Path) -> Path:
+    """A contract with recorded calls to a read-only tool and to one that does not say."""
+    seed, output = tmp_path / "seed.yaml", tmp_path / "mixed.json"
+    seed.write_text(
+        "calls:\n  - {tool: read_env, arguments: {name: HOME}}\n"
+        "  - {tool: forecast, arguments: {city: Oslo}}\n"
+        "  - {tool: read_env, arguments: {name: NOPE}}\n"
+    )
+    result = run("record", "-o", output, "--seed", seed, *SERVER)
+    assert result.exit_code == 0, result.output
+    return output
+
+
+def test_replay_runs_only_read_only_tools(mixed_samples: Path) -> None:
+    result = run("verify", "--replay", "-c", mixed_samples, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "Replayed 1 of 3 sample calls" in result.output
+    assert "Skipped 2" in result.output
+    assert result.output.count("read_env") == 1
+    assert "--replay-all" in result.output
+
+
+@pytest.mark.parametrize("options", [("--replay-all",), ("--replay", "--replay-all")])
+def test_replay_all_runs_every_tool(mixed_samples: Path, options: tuple[str, ...]) -> None:
+    result = run("verify", *options, "-c", mixed_samples, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert "Replayed 3 of 3 sample calls" in result.output
+    assert "Skipped" not in result.output
+
+
+def test_json_says_what_was_replayed(mixed_samples: Path) -> None:
+    verify = ("verify", "--json", "-c", mixed_samples)
+    report = json.loads(run(*verify, "--replay", *SERVER).stdout)
+    assert report["replay"] == {
+        "samples": 3,
+        "replayed": 1,
+        "skipped": [
+            {"path": "samples[0]", "tool": "read_env"},
+            {"path": "samples[2]", "tool": "read_env"},
+        ],
+    }
+    assert json.loads(run(*verify, "--replay-all", *SERVER).stdout)["replay"] == {
+        "samples": 3,
+        "replayed": 3,
+        "skipped": [],
+    }
+    assert json.loads(run(*verify, *SERVER).stdout)["replay"] is None
 
 
 # -- record ------------------------------------------------------------------------------
