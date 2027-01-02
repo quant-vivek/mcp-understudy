@@ -5,6 +5,12 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+Record what your agent really does, and replay it safely. Contracts recorded with earlier versions
+still work. **`verify --replay` now skips calls to tools that are not marked as read-only.** Use
+`--replay-all` to run them too.
+
 ### Added
 
 - `capture` stands between your agent and the real server, and adds each tool call of the agent to the
@@ -20,6 +26,9 @@ The notable changes in each release. The format is based on
   `--no-redact` turns off the built-in rules. Masking can miss things, so still check the file. See
   [masking secrets](docs/reference.md#masking-secrets).
 - `mcp_understudy.redact` does the same for use as a library.
+- A pytest plugin. The fixture `mcp_mock` serves a contract to your agent for one test, lists the calls
+  it received, and can override the answer to a single call, as a user asked.
+- `python -m mcp_understudy` does the same as the `mcp-understudy` command.
 
 ### Changed
 

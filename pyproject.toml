@@ -50,6 +50,9 @@ Changelog = "https://github.com/quant-vivek/mcp-understudy/blob/main/CHANGELOG.m
 [project.scripts]
 mcp-understudy = "mcp_understudy.cli:app"
 
+[project.entry-points.pytest11]
+mcp-understudy = "mcp_understudy.pytest_plugin"
+
 [dependency-groups]
 dev = [
     "mypy>=1.18",
