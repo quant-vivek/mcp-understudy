@@ -272,7 +272,11 @@ calls:
 mcp-understudy record --seed seed.yaml python server.py
 ```
 
-**These calls really run**, and the responses are saved. Passwords, API keys and other common secrets
+Or let your agent make the calls: with
+[`mcp-understudy capture`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#saving-the-calls-of-your-agent)
+in front of the real server, each call of the agent is added to the contract.
+
+**The calls in a seed file really run**, and the responses are saved. Passwords, API keys and other common secrets
 are masked first. Masking can miss things, so check the file for private data before you commit it.
 See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files) and
 [masking secrets](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#masking-secrets).

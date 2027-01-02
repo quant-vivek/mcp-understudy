@@ -431,7 +431,7 @@ _SeedLoader.yaml_implicit_resolvers = {
 
 
 def _transport(
-    target: Target, timeout: float, errors: _sdk.HttpErrors, output: _sdk.ServerOutput
+    target: Target, timeout: float | None, errors: _sdk.HttpErrors, output: _sdk.ServerOutput
 ) -> _sdk.Transport:
     if isinstance(target, StdioTarget):
         return _sdk.stdio_transport(
@@ -443,6 +443,21 @@ def _transport(
     if target.transport == "sse":
         return _sdk.sse_transport(target.url, target.headers, timeout, errors)
     return _sdk.http_transport(target.url, target.headers, errors)
+
+
+def open_transport(target: Target, errors: _sdk.HttpErrors) -> _sdk.Transport:
+    """Connect to a server without a limit to how long its answers take, and show its log."""
+    if isinstance(target, StdioTarget):
+        return _sdk.open_stdio_transport(target.command, list(target.args), target.env, target.cwd)
+    return _transport(target, None, errors, _sdk.ServerOutput())
+
+
+def describe_error(error: BaseException, target: Target, errors: _sdk.HttpErrors) -> str:
+    """Say what went wrong with a connection, in words that are safe to show."""
+    cause = _root_cause(error)
+    if isinstance(cause, RecordError):
+        return str(cause)
+    return _explain(cause, str(cause) or type(cause).__name__, target, errors)
 
 
 def _check_headers(headers: Mapping[str, str]) -> None:
@@ -573,6 +588,11 @@ async def _call(
         if _sdk.is_connection_closed(error):
             raise RecordError(f"calling {call.tool} failed: {explain(error)}") from error
         return CallFailure(explain(error))
+    return read_response(call, result)
+
+
+def read_response(call: ToolCall, result: JsonObject) -> ToolResponse | CallFailure:
+    """Take what belongs in a contract from the result of a call, as the server sent it."""
     if result.get("resultType", "complete") != "complete":
         return CallFailure(f"{call.tool} asked for user input, which a recording cannot give")
     try:
