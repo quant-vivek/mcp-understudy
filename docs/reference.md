@@ -2,7 +2,7 @@
 
 The details behind the [README](../README.md).
 
-- [Record](#record) and [seed files](#seed-files)
+- [Record](#record), [seed files](#seed-files), [saving the calls of your agent](#saving-the-calls-of-your-agent), [recording again](#recording-again) and [masking secrets](#masking-secrets)
 - [Mock](#mock), [samples written by hand](#samples-written-by-hand) and [the pytest fixture](#the-pytest-fixture)
 - [Verify](#verify), its [exit codes](#exit-codes), [the report](#reading-the-report) and [`--replay`](#replaying-sample-calls)
 - [What counts as drift](#what-counts-as-drift) and [changed descriptions](#changed-descriptions)
@@ -48,16 +48,118 @@ calls:
     arguments: {city: Paris}
 ```
 
-- **The calls really run**, in this order, and again with each `verify --replay`. Leave out anything
-  with side effects you do not want.
+- **The calls really run**, in this order. Leave out anything with side effects you do not want.
+  `verify --replay` runs those to read-only tools again, and `verify --replay-all` all of them.
 - Choose calls that always give the same answer, or the contract changes with every recording.
-- Responses are saved as they are, including their `_meta`. Check them for private data before you
-  commit the file.
+- Responses are saved including their `_meta`, with [common secrets masked](#masking-secrets). Check
+  them for private data before you commit the file.
 - A call that the tool reports as failed is saved too, so you can test how your agent copes.
 - A call that gets no usable answer, such as a protocol error or a timeout, cannot be saved. `record`
   leaves it out, says so, saves everything else and exits with 1. You can
   [write such a sample by hand](#samples-written-by-hand).
-- Recording again without `--seed` drops the saved responses.
+- Recording again without `--seed` drops the saved responses, unless you add
+  [`--keep-samples`](#recording-again).
+
+### Saving the calls of your agent
+
+Instead of writing a seed file, let your agent make the calls. Record the server once, so that there
+is a contract. Then put `mcp-understudy capture` in front of the server in the configuration of your
+agent:
+
+```bash
+mcp-understudy record --output /path/to/search.drift.json npx -y some-mcp-server
+```
+
+```json
+{
+  "mcpServers": {
+    "search": {
+      "command": "mcp-understudy",
+      "args": [
+        "capture", "--output", "/path/to/search.drift.json", "--env", "API_KEY",
+        "npx", "-y", "some-mcp-server"
+      ],
+      "env": {"API_KEY": "..."}
+    }
+  }
+}
+```
+
+Use your agent as usual. It still talks to the real server, since every message is passed on as it
+is. Each tool call is added to the contract as soon as it has been answered.
+
+- **A call that the contract has already is not changed.** The first answer stays, and so do samples
+  that you wrote by hand. To save a newer answer, delete the sample first.
+- [Common secrets are masked](#masking-secrets) in the file, and not in what the agent gets. A call
+  with a secret in its arguments is not saved. The masking options are those of `record`.
+- Calls that change something are saved as well. `verify --replay` skips them if their tools are not
+  marked as read-only, but [`--replay-all`](#replaying-sample-calls) repeats them.
+- `capture` makes no calls of its own. It does not save calls that get no usable answer, or calls to
+  tools that the contract does not have.
+- The agent has to start `capture` by command. The server can be a command or a URL, with `--header`
+  and `--transport` as usual.
+- Use full paths, because agents often start servers in another folder. `capture` passes on only the
+  environment variables that you name with `--env`.
+- What it saves and leaves out goes to stderr, which most agents show in the log of the server.
+
+### Recording again
+
+`record` writes a new file. Add `--keep-samples` to keep the sample calls of the old one, whether they
+were captured, recorded or written by hand:
+
+```bash
+mcp-understudy record --keep-samples --output search.drift.json npx -y some-mcp-server
+```
+
+They are not run again, but masked like new ones, so repeat the masking options you used before.
+Calls in a `--seed` file replace the same ones in the contract. Samples of tools that the server no
+longer has are dropped, and `record` says so.
+
+### Masking secrets
+
+`record` and `capture` mask common secrets in the responses before they write the file. `record` says
+how many it found:
+
+```text
+Masked 3 value(s): password (2), GitHub token (1). Masking can miss secrets, so check the file before you share it.
+```
+
+**Masking can miss things, so you still have to check the file.** It knows only these:
+
+- **Fields by name:** `password`, `passwd`, `secret`, `client_secret`, `api_key`, `access_token`,
+  `refresh_token`, `id_token`, `private_key`, `authorization`, `cookie` and `set_cookie`. Case, `_` and
+  `-` do not matter, so `apiKey` counts too. The rest of the name does: `db_password` is not masked.
+- **Tokens by format, in any text:** GitHub tokens, keys that start with `sk-` (OpenAI, Anthropic and
+  others), AWS access key IDs, Google API keys, Stripe keys, Slack tokens, JWTs, `Bearer` followed by a
+  token, and private keys in PEM format.
+
+Other text is not understood. In a sentence like "the password is hunter2", only the formats above
+and your own patterns are found. Add what your server returns:
+
+```bash
+mcp-understudy record --seed seed.yaml --redact db_password --redact-pattern "CUST-[0-9]+" python server.py
+```
+
+- `--redact` adds the name of a field, and `--redact-pattern` a
+  [Python regular expression](https://docs.python.org/3/library/re.html#regular-expression-syntax).
+  Both can be repeated. A pattern is applied to each text and number by itself, and everything it
+  matches is masked. Some patterns take forever on some texts. If `record` hangs, stop it with Ctrl-C:
+  nothing is saved then. With `capture`, your agent waits as long as the pattern takes, so try it with
+  `record` first.
+- `--no-redact` turns off the built-in names and formats. Your own still apply.
+- Masked text becomes `[redacted]`, numbers become 0 and booleans `false`. In a field that is masked by
+  name, this goes for everything inside it. Types and fields stay the same, so
+  [`verify --replay`](#replaying-sample-calls) sees no drift.
+- Structured content, text, `_meta` and the text of embedded resources are masked. If a text is JSON,
+  or has one JSON value on each line, the fields in it are masked too. Images, audio and other binary
+  data are saved as they are, and so is what the server declares, such as the descriptions of tools.
+- `token`, `next_token`, `cursor` and `session_id` are not masked, because agents pass them on to the
+  next call, which would not match in the mock. Mask them with `--redact` if they are secret.
+- A call with a secret in its arguments still runs, but is left out of the file, because the mock could
+  not recognise it. So is a call whose result has a secret as the name of a field. `record` names the
+  tool and the kind of secret, and exits with 1.
+- A masked value can break a rule in the tool's output schema, such as a `pattern`. `record` tells you,
+  because some clients refuse such a result. Put a harmless value that fits into the file by hand.
 
 ## Mock
 
@@ -122,7 +224,8 @@ one fails after a minute:
   calls meanwhile. To test that your client gives up at its own deadline, make the delay longer than
   the deadline. Leave it out to test only how your agent copes with the error.
 - `record` replaces all samples, so keep the ones you wrote in a copy of the contract.
-- `verify --replay` sends these calls to the live server too. It ignores the delay.
+- `verify --replay` sends these calls to the live server too, if the tool is marked as read-only. It
+  ignores the delay.
 - Versions up to 0.2.4 refuse a contract with `delaySeconds`.
 
 The mock logs delayed calls to stderr. Here a client gave up on page two without cancelling it, and
@@ -228,8 +331,17 @@ start to return something else behind the same declaration. To catch that, add `
 mcp-understudy verify --replay python server.py
 ```
 
-**The calls really run.** This repeats every sample call in the contract against the live server,
-side effects included. Use it only if each call in your [seed file](#seed-files) is safe to repeat.
+**The calls really run**, so this repeats only those to tools that are marked as read-only, with
+`readOnlyHint: true`, both in the contract and by the server now. `verify` names the tools whose
+calls it skipped. The mark is a claim of the server, and not a guarantee.
+
+Many servers do not mark their tools at all. If each call in the contract is safe to repeat, run them
+all, side effects included:
+
+```bash
+mcp-understudy verify --replay-all python server.py
+```
+
 Without sample calls in the contract nothing is replayed, and `verify` says so.
 
 The results are compared by shape and not by value. Another number, a new timestamp or a longer list
@@ -263,6 +375,15 @@ more than before.
 
 Safety hints that a server leaves out get the defaults of the MCP specification, which assume the
 worst. Dropping `destructiveHint: false` is therefore a breaking change.
+
+### When to record again
+
+Record again when `verify` reports a change that is fine with you, and commit the new contract. The
+diff shows reviewers what they are agreeing to. Add [`--keep-samples`](#recording-again) or pass the
+same `--seed` file, since the saved responses are dropped otherwise.
+
+A new tool is only a warning, so `verify` passes unless you use `--strict`. Until you record again,
+the mock does not have that tool. A new version number alone is info and no reason to record again.
 
 ### Changed descriptions
 
@@ -322,6 +443,9 @@ For a remote server, use a header:
 mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
 ```
 
+There is no built-in OAuth login. If the server needs one, get a token in another way first, and pass
+it as a header.
+
 The contract contains neither the command or URL of the server nor these values. Error messages leave
 out the credentials in a URL or header, and most of the path of the URL.
 
@@ -345,7 +469,7 @@ changes as a table. If that leaves out rows, it says how many changes are missin
 | `target` | The server: a URL, or the command that starts it. Required. |
 | `contract` | The contract file. Default: `mcp-understudy.json`. |
 | `strict` | `true` to fail on warnings too. Default: `false`. |
-| `replay` | `true` to also [repeat the recorded sample calls](#replaying-sample-calls). They really run, side effects included. Default: `false`. |
+| `replay` | `true` to also [repeat the recorded sample calls](#replaying-sample-calls) to read-only tools, or `all` to repeat every call, side effects included. The job summary names the tools that were skipped. Default: `false`. |
 | `description-threshold` | See [Changed descriptions](#changed-descriptions). Default: `0`. |
 | `headers` | HTTP headers for a URL, one `Name: value` per line. Take credentials from secrets: GitHub shows inputs in the log and masks only secrets. |
 | `env` | Names of environment variables to pass on to a server started by command. Set their values with `env:` on the step. |
@@ -368,8 +492,8 @@ up:
           env: API_KEY
 ```
 
-Leave out `strict` to fail only on breaking changes. When a change is fine with you, record the
-server again and commit the new contract. The diff shows reviewers what they are agreeing to.
+Leave out `strict` to fail only on breaking changes. See also
+[when to record again](#when-to-record-again).
 
 ## JSON output
 
@@ -386,6 +510,7 @@ the table. The exit codes stay the same, and errors still go to stderr.
     "warning": 0,
     "info": 0
   },
+  "replay": null,
   "changes": [
     {
       "severity": "breaking",
@@ -399,6 +524,17 @@ the table. The exit codes stay the same, and errors still go to stderr.
       "drift": null
     }
   ]
+}
+```
+
+`replay` is `null` without `--replay`. With it, it says how many sample calls there are, how many were
+replayed, and which were skipped because their tool is not marked as read-only:
+
+```json
+{
+  "samples": 4,
+  "replayed": 3,
+  "skipped": [{"path": "samples[3]", "tool": "save_favourite"}]
 }
 ```
 
@@ -432,8 +568,27 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+`record_contract` also takes `calls`, and returns the responses as the server sent them. Mask them
+before you save the contract:
+
+```python
+from mcp_understudy.redact import Masked, Redactor
+
+redactor = Redactor(names=["db_password"], patterns=[r"CUST-[0-9]+"])
+samples = []
+for sample in contract.samples:
+    result = redactor.redact(sample, sample.response)
+    if isinstance(result, Masked):  # Otherwise the call has to be left out.
+        samples.append(sample.model_copy(update={"response": result.response}))
+contract = contract.model_copy(update={"samples": samples})
+```
+
+`result.found` says how many values each rule masked. For a call that has to be left out, the result
+is a `Withheld`, and `result.where` says where the secret is.
+
 To repeat the sample calls as well, use `replay_contract` from `mcp_understudy.recorder` and
-`diff_replay` from `mcp_understudy.replay`.
+`diff_replay` from `mcp_understudy.replay`. It runs only the calls to read-only tools, unless you
+pass `replay_all=True`.
 
 `mcp_understudy.mocker` has `serve_stdio`, `serve_http` and `create_http_app`, which returns an ASGI
 app. Each accepts `strict=True`.
@@ -444,6 +599,8 @@ app. Each accepts `strict=True`.
   that behaves differently behind the same declaration.
 - `--replay` sees only the calls you recorded, and only the shape of their results. It does not
   notice wrong values, reworded text, or a changed item in a list that is empty in either result.
+- `--replay` sends the recorded arguments as they are. If one of them has expired since, such as the
+  cursor of a second page, the call fails and is reported as breaking.
 - With `--replay`, a tool that returns an object keyed by changing values, such as ids, is reported
   as breaking unless its output schema describes the values with a schema in `additionalProperties`
   (`true` is not enough). The keys appear in the report either way.

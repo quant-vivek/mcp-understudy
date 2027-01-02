@@ -65,7 +65,12 @@ class CallFailure:
     message: str
 
 
-ReplayOutcome: TypeAlias = ToolResponse | CallFailure | None
+@dataclass(frozen=True, slots=True)
+class CallSkipped:
+    """A call that was not repeated, because its tool is not marked as read-only."""
+
+
+ReplayOutcome: TypeAlias = ToolResponse | CallFailure | CallSkipped | None
 """What a sample call gave this time. ``None`` if the server no longer has the tool."""
 
 
@@ -148,12 +153,16 @@ async def record_contract(
 
 
 async def replay_contract(
-    target: Target, baseline: Contract, *, timeout: float | None = None
+    target: Target, baseline: Contract, *, timeout: float | None = None, replay_all: bool = False
 ) -> tuple[Contract, list[ReplayOutcome]]:
     """Snapshot what a server declares, and execute the sample calls of a contract again.
 
-    The calls are really executed, in order. The outcomes are in the order of the samples. A call
-    that fails does not stop the others. ``timeout`` works as in ``record_contract``.
+    The calls are really executed, in order, but only those to tools that are marked as read-only
+    both in the contract and by the server now. With ``replay_all``, every call is executed, side
+    effects included.
+
+    The outcomes are in the order of the samples. A call that fails does not stop the others.
+    ``timeout`` works as in ``record_contract``.
 
     Raises:
         RecordError: The server could not be reached, went away, or broke the protocol in
@@ -165,11 +174,17 @@ async def replay_contract(
     ) -> tuple[Contract, list[ReplayOutcome]]:
         current = await _record(connection, (), explain=explain)
         tools = {tool.name for tool in current.tools}
-        return current, await _replay(connection, baseline.samples, tools, explain)
+        allowed = tools if replay_all else _read_only(baseline) & _read_only(current)
+        return current, await _replay(connection, baseline.samples, tools, allowed, explain)
 
     return await _with_connection(
         "check", target, timeout, _needs_handshake(baseline.server.protocol_version), replay
     )
+
+
+def _read_only(contract: Contract) -> set[str]:
+    """The tools that say they change nothing. One that says nothing may change something."""
+    return {tool.name for tool in contract.tools if tool.effective_annotations.is_read_only}
 
 
 def _needs_handshake(protocol_version: str | None) -> bool:
@@ -431,7 +446,7 @@ _SeedLoader.yaml_implicit_resolvers = {
 
 
 def _transport(
-    target: Target, timeout: float, errors: _sdk.HttpErrors, output: _sdk.ServerOutput
+    target: Target, timeout: float | None, errors: _sdk.HttpErrors, output: _sdk.ServerOutput
 ) -> _sdk.Transport:
     if isinstance(target, StdioTarget):
         return _sdk.stdio_transport(
@@ -443,6 +458,21 @@ def _transport(
     if target.transport == "sse":
         return _sdk.sse_transport(target.url, target.headers, timeout, errors)
     return _sdk.http_transport(target.url, target.headers, errors)
+
+
+def open_transport(target: Target, errors: _sdk.HttpErrors) -> _sdk.Transport:
+    """Connect to a server without a limit to how long its answers take, and show its log."""
+    if isinstance(target, StdioTarget):
+        return _sdk.open_stdio_transport(target.command, list(target.args), target.env, target.cwd)
+    return _transport(target, None, errors, _sdk.ServerOutput())
+
+
+def describe_error(error: BaseException, target: Target, errors: _sdk.HttpErrors) -> str:
+    """Say what went wrong with a connection, in words that are safe to show."""
+    cause = _root_cause(error)
+    if isinstance(cause, RecordError):
+        return str(cause)
+    return _explain(cause, str(cause) or type(cause).__name__, target, errors)
 
 
 def _check_headers(headers: Mapping[str, str]) -> None:
@@ -547,13 +577,20 @@ async def _replay(
     connection: _sdk.Connection,
     samples: Sequence[SampleCall],
     tools: Collection[str],
+    allowed: Collection[str],
     explain: _Explain = str,
 ) -> list[ReplayOutcome]:
+    """Repeat the calls to the tools that are ``allowed``, out of those that the server has."""
     outcomes: list[ReplayOutcome] = []
-    if any(sample.tool in tools for sample in samples):
+    if any(sample.tool in allowed for sample in samples):
         await connection.list_tools_for_calling()
     for sample in samples:
-        outcomes.append(await _call(connection, sample, explain) if sample.tool in tools else None)
+        if sample.tool not in tools:
+            outcomes.append(None)
+        elif sample.tool not in allowed:
+            outcomes.append(CallSkipped())
+        else:
+            outcomes.append(await _call(connection, sample, explain))
     return outcomes
 
 
@@ -573,6 +610,11 @@ async def _call(
         if _sdk.is_connection_closed(error):
             raise RecordError(f"calling {call.tool} failed: {explain(error)}") from error
         return CallFailure(explain(error))
+    return read_response(call, result)
+
+
+def read_response(call: ToolCall, result: JsonObject) -> ToolResponse | CallFailure:
+    """Take what belongs in a contract from the result of a call, as the server sent it."""
     if result.get("resultType", "complete") != "complete":
         return CallFailure(f"{call.tool} asked for user input, which a recording cannot give")
     try:

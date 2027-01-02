@@ -18,6 +18,7 @@ import signal
 import sys
 import threading
 import traceback
+from collections import Counter
 from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from enum import StrEnum
@@ -33,12 +34,15 @@ from rich.text import Text
 from typer.core import TyperGroup
 
 from mcp_understudy import _sdk
+from mcp_understudy.capture import CallSaver, capture_calls
 from mcp_understudy.differ import Severity, diff_contracts
-from mcp_understudy.mocker import HTTP_PATH, MockError, serve_http, serve_stdio
+from mcp_understudy.mocker import HTTP_PATH, MockError, fits_schema, serve_http, serve_stdio
 from mcp_understudy.models import (
     DEFAULT_CONTRACT_PATH,
     Contract,
     ContractError,
+    ToolCall,
+    ToolResponse,
     escape_invisible,
     load_contract,
     save_contract,
@@ -46,6 +50,8 @@ from mcp_understudy.models import (
 from mcp_understudy.recorder import (
     DEFAULT_START_TIMEOUT,
     DEFAULT_TIMEOUT,
+    CallFailure,
+    CallSkipped,
     HttpTarget,
     RecordError,
     StdioTarget,
@@ -55,6 +61,7 @@ from mcp_understudy.recorder import (
     replay_contract,
     split_url,
 )
+from mcp_understudy.redact import Masked, Redactor, Withheld
 from mcp_understudy.replay import diff_replay
 
 if TYPE_CHECKING:
@@ -63,6 +70,7 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from mcp_understudy.differ import Change, DriftReport
+    from mcp_understudy.models import JsonObject, SampleCall
     from mcp_understudy.recorder import ReplayOutcome
 
 EXIT_INCOMPLETE: Final = 1
@@ -149,6 +157,10 @@ def _show_any_text() -> None:
             stream.reconfigure(errors="backslashreplace")
 
 
+# Without this, Python would print what the other modules log even if no command asked for it.
+# ``mock`` does, and shows it through the root logger.
+logging.getLogger("mcp_understudy").addHandler(logging.NullHandler())
+
 app = typer.Typer(
     cls=_Commands,
     add_completion=False,
@@ -164,8 +176,13 @@ _MISPLACED: Final = frozenset(
         "--contract",
         "--description-threshold",
         "--json",
+        "--keep-samples",
+        "--no-redact",
         "--output",
+        "--redact",
+        "--redact-pattern",
         "--replay",
+        "--replay-all",
         "--seed",
         "--strict",
     }
@@ -227,6 +244,32 @@ TransportOption = Annotated[
         "Streamable HTTP.",
     ),
 ]
+RedactOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--redact",
+        metavar="NAME",
+        help="Also mask the fields with this name in recorded results. Repeatable.",
+        show_default=False,
+    ),
+]
+RedactPatternOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--redact-pattern",
+        metavar="REGEX",
+        help="Also mask what this regular expression matches in recorded results. Repeatable.",
+        show_default=False,
+    ),
+]
+NoRedactOption = Annotated[
+    bool,
+    typer.Option(
+        "--no-redact",
+        help="Do not mask passwords, API keys and other common secrets. Only what --redact "
+        "and --redact-pattern name is masked then.",
+    ),
+]
 TimeoutOption = Annotated[
     float | None,
     typer.Option(
@@ -272,6 +315,17 @@ def record(
             help="YAML or JSON file with tool calls to execute and record. They really run.",
         ),
     ] = None,
+    keep_samples: Annotated[
+        bool,
+        typer.Option(
+            "--keep-samples",
+            help="Keep the sample calls that the file has already, without running them. Calls in "
+            "the seed file replace the same ones.",
+        ),
+    ] = False,
+    redact: RedactOption = None,
+    redact_pattern: RedactPatternOption = None,
+    no_redact: NoRedactOption = False,
     env: EnvOption = None,
     header: HeaderOption = None,
     transport: TransportOption = ClientTransport.AUTO,
@@ -279,22 +333,38 @@ def record(
 ) -> None:
     """Snapshot a live MCP server into a contract file.
 
-    Exits with 1 if a sample call got no usable answer. The rest is saved all the same.
+    Exits with 1 if a sample call was left out. The rest is saved all the same.
     """
+    if seed is None and not keep_samples and (redact or redact_pattern or no_redact):
+        raise typer.BadParameter(
+            "--redact, --redact-pattern and --no-redact only apply to sample calls, from --seed or "
+            "--keep-samples."
+        )
     server = _parse_target(target, env or [], header or [], transport)
     _warn_about_misplaced_options(context, target)
-    left_out: list[str] = []
     try:
+        redactor = Redactor(redact or (), redact_pattern or (), built_in=not no_redact)
+    except ValueError as error:
+        _fail(error)
+    failed_calls: list[tuple[ToolCall, str]] = []
+    try:
+        # Read first, so that a file that cannot be used stops this before it is overwritten.
+        kept = load_contract(output).samples if keep_samples and output.exists() else []
         calls = load_calls(seed) if seed else []
         contract = asyncio.run(
             record_contract(
                 server,
                 calls=calls,
                 timeout=timeout,
-                on_failed_call=lambda call, reason: left_out.append(f"{call.tool}: {reason}"),
+                on_failed_call=lambda call, reason: failed_calls.append((call, reason)),
             )
         )
-        dropped = 0 if seed else _count_samples(output)
+        contract, gone = _with_samples(contract, kept)
+        # Outside of the event loop, where Ctrl-C can stop a pattern that takes forever.
+        masking = _Masking(redactor)
+        contract = masking.apply(contract)
+        left_out = masking.explain(failed_calls)
+        dropped = 0 if seed or keep_samples else _count_samples(output)
         save_contract(contract, output)
     except (ContractError, RecordError, OSError) as error:
         _fail(error)
@@ -307,16 +377,88 @@ def record(
         console.print(Text(message, style="yellow"), soft_wrap=True)
     if dropped:
         message = (
-            f"Dropped {dropped} sample call(s) from the previous file. Use --seed to keep them."
+            f"Dropped {dropped} sample call(s) from the previous file. Use --keep-samples to keep "
+            "them, or --seed to record them again."
         )
         console.print(Text(message, style="yellow"), soft_wrap=True)
-    if left_out:
-        lines = [
-            f"{len(left_out)} sample call(s) got no usable answer and were left out:",
-            *left_out,
-        ]
-        _say("\n  ".join(escape_invisible(line) for line in lines), style="bold red")
+    if gone:
+        names = escape_invisible(", ".join(dict.fromkeys(sample.tool for sample in gone)))
+        message = (
+            f"Dropped {len(gone)} sample call(s), because the server no longer has their tools: "
+            f"{names}"
+        )
+        console.print(Text(message, style="yellow"), soft_wrap=True)
+    for message in masking.summary():
+        console.print(Text(escape_invisible(message), style="yellow"), soft_wrap=True)
+    for reason, calls_left_out in (
+        ("got no usable answer and were left out", left_out),
+        (
+            "were left out, because they would not work with a masked value",
+            masking.withheld,
+        ),
+    ):
+        if calls_left_out:
+            lines = [f"{len(calls_left_out)} sample call(s) {reason}:", *calls_left_out]
+            _say("\n  ".join(escape_invisible(line) for line in lines), style="bold red")
+    if left_out or masking.withheld:
         raise typer.Exit(EXIT_INCOMPLETE)
+
+
+class _Masking:
+    """Masks the sample calls of a contract, and remembers what to tell about it."""
+
+    def __init__(self, redactor: Redactor) -> None:
+        self._redactor = redactor
+        self._found: Counter[str] = Counter()
+        self._unfit: list[str] = []
+        self.withheld: list[str] = []
+        """Each call that was left out, with the reason but without the value."""
+
+    def apply(self, contract: Contract) -> Contract:
+        schemas = {tool.name: tool.output_schema for tool in contract.tools}
+        samples: list[SampleCall] = []
+        for sample in contract.samples:
+            result = self._redact(sample, sample.response)
+            if result is None:
+                continue
+            samples.append(sample.model_copy(update={"response": result.response}))
+            self._found.update(result.found)
+            schema, value = schemas[sample.tool], result.response.structured_content
+            is_changed = value != sample.response.structured_content
+            if schema is not None and is_changed and not fits_schema(schema, value):
+                self._unfit.append(sample.tool)
+        return contract.model_copy(update={"samples": samples})
+
+    def explain(self, failed: list[tuple[ToolCall, str]]) -> list[str]:
+        """Say why calls failed. The reason comes from the server, which may repeat a secret."""
+        lines = []
+        for call, reason in failed:
+            answer = ToolResponse(content=[{"type": "text", "text": reason}])
+            if result := self._redact(call, answer):
+                lines.append(f"{call.tool}: {result.response.content[0]['text']}")
+        return lines
+
+    def _redact(self, call: ToolCall, response: ToolResponse) -> Masked | None:
+        result = self._redactor.redact(call, response)
+        if isinstance(result, Withheld):
+            where = "the arguments" if result.where == "arguments" else "the name of a field"
+            self.withheld.append(f"{call.tool}: {', '.join(result.found)} in {where}")
+            return None
+        return result
+
+    def summary(self) -> Iterator[str]:
+        if self._found:
+            rules = ", ".join(f"{rule} ({count})" for rule, count in self._found.items())
+            yield (
+                f"Masked {self._found.total()} value(s): {rules}. Masking can miss secrets, so "
+                "check the file before you share it."
+            )
+        if self._unfit:
+            names = ", ".join(dict.fromkeys(self._unfit))
+            yield (
+                f"{len(self._unfit)} masked result(s) do not fit the output schema of the tool, so "
+                f"clients may refuse them: {names}"
+            )
 
 
 @app.command(context_settings=_TARGET_LAST)
@@ -341,8 +483,15 @@ def verify(
         bool,
         typer.Option(
             "--replay",
-            help="Also repeat the recorded sample calls, and compare the shape of the results. "
-            "They really run, side effects included.",
+            help="Also repeat the recorded sample calls to tools that are marked as read-only, and "
+            "compare the shape of the results. They really run.",
+        ),
+    ] = False,
+    replay_all: Annotated[
+        bool,
+        typer.Option(
+            "--replay-all",
+            help="Like --replay, but for all tools, side effects included.",
         ),
     ] = False,
     as_json: Annotated[
@@ -364,14 +513,17 @@ def verify(
     try:
         baseline = load_contract(contract)
         recorded_over = baseline.server.protocol_version
+        replay = replay or replay_all
         repeated = baseline if replay else baseline.model_copy(update={"samples": []})
-        current, outcomes = asyncio.run(replay_contract(server, repeated, timeout=timeout))
+        current, outcomes = asyncio.run(
+            replay_contract(server, repeated, timeout=timeout, replay_all=replay_all)
+        )
     except (ContractError, RecordError) as error:
         _fail(error)
 
     report = diff_contracts(baseline, current, description_threshold=description_threshold)
     if replay:
-        _print_replayed(outcomes)
+        _print_replayed(baseline, outcomes)
         report = report.including(diff_replay(baseline, outcomes))
     exit_code = report.exit_code(strict=strict)
     if exit_code and recorded_over and not _sdk.can_speak(recorded_over):
@@ -383,10 +535,70 @@ def verify(
             "the contract again here. Both SDK versions can check that one."
         )
     if as_json:
-        typer.echo(_report_json(report, exit_code=exit_code))
+        replayed = _describe_replay(baseline, outcomes) if replay else None
+        typer.echo(_report_json(report, replayed, exit_code=exit_code))
     else:
         _print_report(report, failed=exit_code != 0)
     raise typer.Exit(exit_code)
+
+
+@app.command(context_settings=_TARGET_LAST)
+def capture(
+    context: typer.Context,
+    target: TargetArgument,
+    output: Annotated[
+        Path,
+        typer.Option(
+            "--output", "-o", help="Contract file to add the calls to. It has to exist already."
+        ),
+    ] = DEFAULT_CONTRACT_PATH,
+    redact: RedactOption = None,
+    redact_pattern: RedactPatternOption = None,
+    no_redact: NoRedactOption = False,
+    env: EnvOption = None,
+    header: HeaderOption = None,
+    transport: TransportOption = ClientTransport.AUTO,
+) -> None:
+    """Stand between an agent and a live MCP server, and save the agent's tool calls.
+
+    Put this command in the configuration of the agent, in place of that of the server. It talks to
+    the agent over stdio. Calls that the contract has already are not changed.
+    """
+    server = _parse_target(target, env or [], header or [], transport)
+    _warn_about_misplaced_options(context, target)
+    _log_to_stderr()
+    try:
+        redactor = Redactor(redact or (), redact_pattern or (), built_in=not no_redact)
+        saver = CallSaver(output, redactor)
+        contract = saver.read()
+    except ValueError as error:  # A ``ContractError`` is one too.
+        _fail(error)
+    _say(f"Passing everything on to {server}, and adding new calls to {output}")
+    if sys.stdin.isatty():
+        _say(
+            f"Waiting for an MCP client of {escape_invisible(contract.server.name)} to write to "
+            "stdin. Press Ctrl-C to stop."
+        )
+    with _stopping_at_once():
+        asyncio.run(_capture(server, saver))
+
+
+async def _capture(server: Target, saver: CallSaver) -> None:
+    async with _sdk.stdio_server() as client:
+        try:
+            await capture_calls(server, client, saver)
+        except RecordError as error:
+            _say(f"error: {escape_invisible(str(error))}", style="bold red")
+            sys.stderr.flush()
+            # The thread that reads stdin cannot be interrupted, and would keep this process, and
+            # so the client, waiting for a server that is gone.
+            os._exit(EXIT_ERROR)
+
+
+def _log_to_stderr() -> None:
+    """Show the log of this package. Over stdio, stdout is for the protocol alone."""
+    logging.basicConfig(level=logging.WARNING, format="mcp-understudy: %(message)s")
+    logging.getLogger("mcp_understudy").setLevel(logging.INFO)
 
 
 @app.command()
@@ -412,9 +624,7 @@ def mock(
     ] = False,
 ) -> None:
     """Serve a contract file as a local MCP server, without the real one."""
-    # Stdout carries the protocol when serving over stdio, so everything else goes to stderr.
-    logging.basicConfig(level=logging.WARNING, format="mcp-understudy: %(message)s")
-    logging.getLogger("mcp_understudy").setLevel(logging.INFO)
+    _log_to_stderr()
     # Version 1 of the SDK logs a traceback here whenever an HTTP client simply disconnects.
     logging.getLogger("mcp.server.streamable_http").setLevel(logging.CRITICAL)
     try:
@@ -578,6 +788,15 @@ def _fail(error: Exception | str) -> NoReturn:
     raise typer.Exit(EXIT_ERROR) from (error if isinstance(error, Exception) else None)
 
 
+def _with_samples(contract: Contract, kept: list[SampleCall]) -> tuple[Contract, list[SampleCall]]:
+    """Add older samples to a new contract. Also returns those of tools that are gone."""
+    tools = {tool.name for tool in contract.tools}
+    new = {sample.key: sample for sample in contract.samples}
+    samples = [new.pop(sample.key, sample) for sample in kept if sample.tool in tools]
+    gone = [sample for sample in kept if sample.tool not in tools]
+    return contract.model_copy(update={"samples": [*samples, *new.values()]}), gone
+
+
 def _count_samples(path: Path) -> int:
     """How many samples a contract file holds, treating an unreadable one as empty."""
     try:
@@ -602,13 +821,14 @@ def _summary(contract: Contract) -> str:
     return f"{escape_invisible(contract.server.name)} ({', '.join(parts)})"
 
 
-def _report_json(report: DriftReport, *, exit_code: int) -> str:
+def _report_json(report: DriftReport, replayed: JsonObject | None = None, *, exit_code: int) -> str:
     """The report as JSON in visible ASCII, which is safe to print whatever the server sent."""
     data = {
         "formatVersion": REPORT_FORMAT_VERSION,
         "failed": exit_code != 0,
         "exitCode": exit_code,
         "counts": {severity: len(report.of(severity)) for severity in Severity},
+        "replay": replayed,
         "changes": [asdict(change) for change in report.changes],
     }
     # A server can send NaN and infinities, which are not JSON. They become strings.
@@ -619,18 +839,42 @@ def _report_json(report: DriftReport, *, exit_code: int) -> str:
     return text.replace("##", "#\\u0023")
 
 
-def _print_replayed(outcomes: list[ReplayOutcome]) -> None:
-    """Say how many sample calls were made."""
-    replayed = sum(outcome is not None for outcome in outcomes)
-    message = f"Replayed {replayed} of {len(outcomes)} sample calls."
+def _describe_replay(baseline: Contract, outcomes: list[ReplayOutcome]) -> JsonObject:
+    """What the JSON report says about the sample calls, apart from changes in their results."""
+    skipped: list[JsonValue] = [
+        {"path": f"samples[{index}]", "tool": sample.tool}
+        for index, (sample, outcome) in enumerate(zip(baseline.samples, outcomes, strict=True))
+        if isinstance(outcome, CallSkipped)
+    ]
+    return {"samples": len(outcomes), "replayed": _count_replayed(outcomes), "skipped": skipped}
+
+
+def _count_replayed(outcomes: list[ReplayOutcome]) -> int:
+    return sum(isinstance(outcome, (ToolResponse, CallFailure)) for outcome in outcomes)
+
+
+def _print_replayed(baseline: Contract, outcomes: list[ReplayOutcome]) -> None:
+    """Say how many sample calls were made, and why others were not."""
     if not outcomes:
-        message = (
-            "Nothing was replayed: the contract has no sample calls. Use record --seed to add some."
+        _say(
+            "Nothing was replayed: the contract has no sample calls. "
+            "Use record --seed to add some.",
+            style="yellow",
         )
-    elif replayed < len(outcomes):
-        message += " The server no longer has the tools of the others."
-    style = "none" if outcomes and replayed == len(outcomes) else "yellow"
-    _say(message, style=style)
+        return
+    replayed = _count_replayed(outcomes)
+    message = f"Replayed {replayed} of {len(outcomes)} sample calls."
+    if gone := sum(outcome is None for outcome in outcomes):
+        message += f" Left out {gone}, because the server no longer has their tools."
+    pairs = zip(baseline.samples, outcomes, strict=True)
+    if skipped := [sample.tool for sample, outcome in pairs if isinstance(outcome, CallSkipped)]:
+        names = list(dict.fromkeys(skipped))
+        shown = ", ".join([*names[:_MAX_NAMES], *(["…"] if len(names) > _MAX_NAMES else [])])
+        message += (
+            f" Skipped {len(skipped)}, because their tools are not marked as read-only: "
+            f"{escape_invisible(shown)}. Use --replay-all to run those too, side effects included."
+        )
+    _say(message, style="none" if replayed == len(outcomes) else "yellow")
 
 
 def _print_report(report: DriftReport, *, failed: bool) -> None:

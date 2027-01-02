@@ -7,9 +7,32 @@ The notable changes in each release. The format is based on
 
 ### Added
 
+- `capture` stands between your agent and the real server, and adds each tool call of the agent to the
+  contract. So you need no seed file. Calls that the contract has already are not changed. See
+  [saving the calls of your agent](docs/reference.md#saving-the-calls-of-your-agent).
+- `record --keep-samples` records what the server declares now, and keeps the sample calls that the
+  file has already.
+- `verify --json` says how many sample calls were replayed, and which were skipped.
+- The reference says when to record again, that there is no built-in OAuth login, and that a recorded
+  call with an expired argument, such as a cursor, fails when it is replayed.
+- `record --seed` masks passwords, API keys and other common secrets in the responses before it saves
+  them, and says how many. `--redact` and `--redact-pattern` add fields and patterns of your own, and
+  `--no-redact` turns off the built-in rules. Masking can miss things, so still check the file. See
+  [masking secrets](docs/reference.md#masking-secrets).
+- `mcp_understudy.redact` does the same for use as a library.
 - A pytest plugin. The fixture `mcp_mock` serves a contract to your agent for one test, lists the calls
   it received, and can override the answer to a single call, as a user asked.
 - `python -m mcp_understudy` does the same as the `mcp-understudy` command.
+
+### Changed
+
+- `verify --replay` repeats only the calls to tools that are marked as read-only, both in the
+  contract and by the server now, and names the tools it skipped. Before, it repeated every call,
+  side effects included. The new `--replay-all` still does that. In the GitHub Action, that is
+  `replay: all`. In the library, it is `replay_contract(..., replay_all=True)`.
+- `record --seed` leaves out a call that has a secret in its arguments, since the mock could not
+  recognise it with a masked one. It says so and exits with 1. Use `--no-redact` to save such a call
+  as it is.
 
 ## [0.2.6] - 2027-01-01
 

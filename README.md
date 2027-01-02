@@ -16,6 +16,9 @@ commit, and then:
 - **`verify`** compares the live server with the file, and fails your build when it has changed in a
   way that can break you.
 
+To fill the file with real answers, **`capture`** saves the tool calls that your agent makes while it
+works with the real server.
+
 ![Terminal output of mcp-understudy verify. A table lists three breaking changes to the tool get_forecast (a lower maximum for days, a result that may now be null, and a tool that is no longer read-only), a warning with the old and new description, and two changes that are only info. The last line says FAILED, and the exit code is 1.](https://raw.githubusercontent.com/quant-vivek/mcp-understudy/main/docs/verify.png)
 
 An agent relies on more of a server than its URL: the parameters of each tool, the shape of the
@@ -165,6 +168,8 @@ mcp-understudy verify --env API_KEY npx -y some-mcp-server
 mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
 ```
 
+There is no built-in OAuth login, so get a token in another way first if the server needs one.
+
 The contract contains neither these values nor the command or URL of the server. The
 [security policy](https://github.com/quant-vivek/mcp-understudy/blob/main/SECURITY.md) says what else to know, and how to report a vulnerability.
 
@@ -267,8 +272,14 @@ calls:
 mcp-understudy record --seed seed.yaml python server.py
 ```
 
-**These calls really run**, and the responses are saved as they are, so check them for private data
-before you commit the file. See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files).
+Or let your agent make the calls: with
+[`mcp-understudy capture`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#saving-the-calls-of-your-agent)
+in front of the real server, each call of the agent is added to the contract.
+
+**The calls in a seed file really run**, and the responses are saved. Passwords, API keys and other common secrets
+are masked first. Masking can miss things, so check the file for private data before you commit it.
+See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files) and
+[masking secrets](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#masking-secrets).
 
 To test a failure that is hard to cause, such as a second page that times out, use `override` in the
 test, or add the response to the contract yourself. Both can also make the mock wait before it answers,
@@ -350,7 +361,8 @@ jobs:
 
 The step fails exactly when `verify` would, and the job summary shows the changes as a table. When a
 change is fine with you, record the server again and commit the new contract. The diff shows
-reviewers what they are agreeing to.
+reviewers what they are agreeing to. See
+[when to record again](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#when-to-record-again).
 
 **Pull requests:** GitHub does not pass these secrets to pull requests from forks or from Dependabot,
 so the token would be empty there and the check would fail. Add `pull_request:` if the server needs
@@ -386,7 +398,8 @@ contract. See [SDK versions](https://github.com/quant-vivek/mcp-understudy/blob/
 
 - `verify` compares what the server *declares*. It does not notice a tool that behaves differently
   behind the same declaration. [`--replay`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#replaying-sample-calls) repeats the recorded calls
-  and compares the shape of the results, but not their values. Those calls really run.
+  to read-only tools and compares the shape of the results, but not their values. Those calls really
+  run.
 - Contracts do not hold the contents of resources or the messages of prompts. The mock returns marked
   placeholders for those, or an error with `--strict`.
 - A schema that is too unusual to compare in detail is reported as breaking when it changes. False

@@ -351,6 +351,11 @@ def _dump(model: BaseModel) -> JsonObject:
     return model.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
+def fits_schema(schema: JsonObject, value: JsonValue) -> bool:
+    """Whether a value fits a schema, as far as the mock can check that."""
+    return next(_validator(schema)(value), None) is None
+
+
 def _validator(
     schema: JsonObject, *, apply_defaults: bool = False
 ) -> Callable[[JsonValue], Iterator[str]]:
