@@ -2,4 +2,4 @@ extend = "../pyproject.toml"
 
 # These files are read and copied by people who do not use this project's rules.
 [lint]
-extend-ignore = ["S101", "S603", "S607", "T201", "TC003"]
+extend-ignore = ["ANN001", "ANN201", "S101", "S603", "S607", "T201", "TC003"]

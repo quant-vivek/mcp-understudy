@@ -16,6 +16,9 @@ commit, and then:
 - **`verify`** compares the live server with the file, and fails your build when it has changed in a
   way that can break you.
 
+To fill the file with real answers, **`capture`** saves the tool calls that your agent makes while it
+works with the real server.
+
 ![Terminal output of mcp-understudy verify. A table lists three breaking changes to the tool get_forecast (a lower maximum for days, a result that may now be null, and a tool that is no longer read-only), a warning with the old and new description, and two changes that are only info. The last line says FAILED, and the exit code is 1.](https://raw.githubusercontent.com/quant-vivek/mcp-understudy/main/docs/verify.png)
 
 An agent relies on more of a server than its URL: the parameters of each tool, the shape of the
@@ -221,32 +224,27 @@ pip install pytest mcp-understudy
 pytest test_over_stdio.py
 ```
 
-The test starts the mock, needs no network, and works with versions 1 and 2 of the `mcp` SDK. If
-your agent takes a URL, start the mock once for all tests with a fixture:
+The test starts the mock, needs no network, and works with versions 1 and 2 of the `mcp` SDK.
+
+If your agent takes a URL, use the `mcp_mock` fixture. pytest finds it once `mcp-understudy` is
+installed:
 
 ```python
-@pytest.fixture(scope="session")
-def weather_url() -> Iterator[str]:
-    with socket.socket() as probe:  # Ask the system for a free port.
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    command = ["mcp-understudy", "mock", "--strict", str(CONTRACT)]
-    mock = subprocess.Popen([*command, "--transport", "http", "--port", str(port)])
-    try:
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                socket.create_connection(("127.0.0.1", port), timeout=1).close()
-                break
-            except OSError:
-                if mock.poll() is not None or time.monotonic() > deadline:
-                    pytest.fail("the mock did not start")
-                time.sleep(0.1)
-        yield f"http://127.0.0.1:{port}/mcp"
-    finally:
-        mock.terminate()
-        mock.wait(timeout=10)
+def test_no_alerts(mcp_mock):
+    weather = mcp_mock("weather.drift.json")
+    assert asyncio.run(alert_summary(weather.url, "GB")) == "0 alerts."
+
+
+def test_alerts_time_out(mcp_mock):
+    weather = mcp_mock("weather.drift.json")
+    weather.override("get_alerts", {"country": "GB"}, error="timeout")
+    assert asyncio.run(alert_summary(weather.url, "GB")) == "Alerts are not available."
+    assert weather.calls[0].tool == "get_alerts"
 ```
+
+Each test gets a mock of its own, which stops when the test ends. `override` changes the answer to one
+call for that test only, and `calls` lists what your agent called. See
+[the pytest fixture](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#the-pytest-fixture).
 
 Both files are complete in
 [`examples/`](https://github.com/quant-vivek/mcp-understudy/tree/main/examples).
@@ -274,12 +272,20 @@ calls:
 mcp-understudy record --seed seed.yaml python server.py
 ```
 
-**These calls really run**, and the responses are saved as they are, so check them for private data
-before you commit the file. See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files).
+Or let your agent make the calls: with
+[`mcp-understudy capture`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#saving-the-calls-of-your-agent)
+in front of the real server, each call of the agent is added to the contract.
 
-To test a failure that is hard to cause, such as a second page that times out, add the response to the
-contract yourself. With `delaySeconds` the mock waits before it answers, so you can also test that
-your client gives up in time. See
+**The calls in a seed file really run**, and the responses are saved. Passwords, API keys and other common secrets
+are masked first. Masking can miss things, so check the file for private data before you commit it.
+See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files) and
+[masking secrets](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#masking-secrets).
+
+To test a failure that is hard to cause, such as a second page that times out, use `override` in the
+test, or add the response to the contract yourself. Both can also make the mock wait before it answers,
+so you can test that your client gives up in time. See
+[the pytest fixture](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#the-pytest-fixture)
+and
 [samples written by hand](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#samples-written-by-hand).
 
 ### LangGraph
@@ -345,7 +351,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: quant-vivek/mcp-understudy@v0.2.6
+      - uses: quant-vivek/mcp-understudy@v0.3.0
         with:
           target: https://example.com/mcp
           strict: true

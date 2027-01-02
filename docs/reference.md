@@ -2,8 +2,8 @@
 
 The details behind the [README](../README.md).
 
-- [Record](#record) and [seed files](#seed-files)
-- [Mock](#mock), and [samples written by hand](#samples-written-by-hand)
+- [Record](#record), [seed files](#seed-files), [saving the calls of your agent](#saving-the-calls-of-your-agent), [recording again](#recording-again) and [masking secrets](#masking-secrets)
+- [Mock](#mock), [samples written by hand](#samples-written-by-hand) and [the pytest fixture](#the-pytest-fixture)
 - [Verify](#verify), its [exit codes](#exit-codes), [the report](#reading-the-report) and [`--replay`](#replaying-sample-calls)
 - [What counts as drift](#what-counts-as-drift) and [changed descriptions](#changed-descriptions)
 - [SDK versions](#sdk-versions)
@@ -51,13 +51,115 @@ calls:
 - **The calls really run**, in this order. Leave out anything with side effects you do not want.
   `verify --replay` runs those to read-only tools again, and `verify --replay-all` all of them.
 - Choose calls that always give the same answer, or the contract changes with every recording.
-- Responses are saved as they are, including their `_meta`. Check them for private data before you
-  commit the file.
+- Responses are saved including their `_meta`, with [common secrets masked](#masking-secrets). Check
+  them for private data before you commit the file.
 - A call that the tool reports as failed is saved too, so you can test how your agent copes.
 - A call that gets no usable answer, such as a protocol error or a timeout, cannot be saved. `record`
   leaves it out, says so, saves everything else and exits with 1. You can
   [write such a sample by hand](#samples-written-by-hand).
-- Recording again without `--seed` drops the saved responses.
+- Recording again without `--seed` drops the saved responses, unless you add
+  [`--keep-samples`](#recording-again).
+
+### Saving the calls of your agent
+
+Instead of writing a seed file, let your agent make the calls. Record the server once, so that there
+is a contract. Then put `mcp-understudy capture` in front of the server in the configuration of your
+agent:
+
+```bash
+mcp-understudy record --output /path/to/search.drift.json npx -y some-mcp-server
+```
+
+```json
+{
+  "mcpServers": {
+    "search": {
+      "command": "mcp-understudy",
+      "args": [
+        "capture", "--output", "/path/to/search.drift.json", "--env", "API_KEY",
+        "npx", "-y", "some-mcp-server"
+      ],
+      "env": {"API_KEY": "..."}
+    }
+  }
+}
+```
+
+Use your agent as usual. It still talks to the real server, since every message is passed on as it
+is. Each tool call is added to the contract as soon as it has been answered.
+
+- **A call that the contract has already is not changed.** The first answer stays, and so do samples
+  that you wrote by hand. To save a newer answer, delete the sample first.
+- [Common secrets are masked](#masking-secrets) in the file, and not in what the agent gets. A call
+  with a secret in its arguments is not saved. The masking options are those of `record`.
+- Calls that change something are saved as well. `verify --replay` skips them if their tools are not
+  marked as read-only, but [`--replay-all`](#replaying-sample-calls) repeats them.
+- `capture` makes no calls of its own. It does not save calls that get no usable answer, or calls to
+  tools that the contract does not have.
+- The agent has to start `capture` by command. The server can be a command or a URL, with `--header`
+  and `--transport` as usual.
+- Use full paths, because agents often start servers in another folder. `capture` passes on only the
+  environment variables that you name with `--env`.
+- What it saves and leaves out goes to stderr, which most agents show in the log of the server.
+
+### Recording again
+
+`record` writes a new file. Add `--keep-samples` to keep the sample calls of the old one, whether they
+were captured, recorded or written by hand:
+
+```bash
+mcp-understudy record --keep-samples --output search.drift.json npx -y some-mcp-server
+```
+
+They are not run again, but masked like new ones, so repeat the masking options you used before.
+Calls in a `--seed` file replace the same ones in the contract. Samples of tools that the server no
+longer has are dropped, and `record` says so.
+
+### Masking secrets
+
+`record` and `capture` mask common secrets in the responses before they write the file. `record` says
+how many it found:
+
+```text
+Masked 3 value(s): password (2), GitHub token (1). Masking can miss secrets, so check the file before you share it.
+```
+
+**Masking can miss things, so you still have to check the file.** It knows only these:
+
+- **Fields by name:** `password`, `passwd`, `secret`, `client_secret`, `api_key`, `access_token`,
+  `refresh_token`, `id_token`, `private_key`, `authorization`, `cookie` and `set_cookie`. Case, `_` and
+  `-` do not matter, so `apiKey` counts too. The rest of the name does: `db_password` is not masked.
+- **Tokens by format, in any text:** GitHub tokens, keys that start with `sk-` (OpenAI, Anthropic and
+  others), AWS access key IDs, Google API keys, Stripe keys, Slack tokens, JWTs, `Bearer` followed by a
+  token, and private keys in PEM format.
+
+Other text is not understood. In a sentence like "the password is hunter2", only the formats above
+and your own patterns are found. Add what your server returns:
+
+```bash
+mcp-understudy record --seed seed.yaml --redact db_password --redact-pattern "CUST-[0-9]+" python server.py
+```
+
+- `--redact` adds the name of a field, and `--redact-pattern` a
+  [Python regular expression](https://docs.python.org/3/library/re.html#regular-expression-syntax).
+  Both can be repeated. A pattern is applied to each text and number by itself, and everything it
+  matches is masked. Some patterns take forever on some texts. If `record` hangs, stop it with Ctrl-C:
+  nothing is saved then. With `capture`, your agent waits as long as the pattern takes, so try it with
+  `record` first.
+- `--no-redact` turns off the built-in names and formats. Your own still apply.
+- Masked text becomes `[redacted]`, numbers become 0 and booleans `false`. In a field that is masked by
+  name, this goes for everything inside it. Types and fields stay the same, so
+  [`verify --replay`](#replaying-sample-calls) sees no drift.
+- Structured content, text, `_meta` and the text of embedded resources are masked. If a text is JSON,
+  or has one JSON value on each line, the fields in it are masked too. Images, audio and other binary
+  data are saved as they are, and so is what the server declares, such as the descriptions of tools.
+- `token`, `next_token`, `cursor` and `session_id` are not masked, because agents pass them on to the
+  next call, which would not match in the mock. Mask them with `--redact` if they are secret.
+- A call with a secret in its arguments still runs, but is left out of the file, because the mock could
+  not recognise it. So is a call whose result has a secret as the name of a field. `record` names the
+  tool and the kind of secret, and exits with 1.
+- A masked value can break a rule in the tool's output schema, such as a `pattern`. `record` tells you,
+  because some clients refuse such a result. Put a harmless value that fits into the file by hand.
 
 ## Mock
 
@@ -147,6 +249,52 @@ After `request` comes the JSON-RPC id that the client gave to the call, so you c
 with the same arguments apart. Each connection counts for itself, so two clients can use the same id.
 The first call is not always request 1, so take the id from the line that says the call is waiting.
 
+### The pytest fixture
+
+Installing `mcp-understudy` gives pytest the fixture `mcp_mock`. It serves a contract over HTTP for as
+long as the test runs:
+
+```python
+def test_second_page_fails(mcp_mock):
+    orders = mcp_mock("mcp-understudy.json")
+    orders.override("list_orders", {"cursor": "page-2"}, error="timeout")
+    run_agent(orders.url)
+    assert orders.calls[0].tool == "list_orders"
+```
+
+`mcp_mock(path, strict=True)` looks for a relative path next to the test file first, and then in the
+root folder of pytest. It is strict by default, unlike the `mock` command. A test can start several
+mocks. It can be async, and the agent can run in another process.
+
+- **`url`** is the address of the mock.
+- **`calls`** lists the tool calls received so far, in order. Each has a `tool` and `arguments`. Calls
+  of unknown tools and calls with invalid arguments are in the list too.
+- **`override(tool, arguments, ...)`** changes the answer to one call, recorded or not. The file stays
+  as it is.
+- **`command`** is a list with the command and arguments that serve the same contract over stdio, for
+  an agent that starts its server itself. Overrides and `calls` do not work there, because that is
+  another server.
+
+An override takes `result` or `error`, and optionally `delay_seconds`:
+
+```python
+orders.override("list_orders", {}, result={"orders": [], "nextCursor": None})
+orders.override("list_orders", {"cursor": "page-2"}, error="timeout", delay_seconds=3)
+orders.override("list_orders", {"cursor": "page-3"}, delay_seconds=60)
+```
+
+- `result` is the structured content, which the mock also sends as text. For anything else, give a full
+  tool result. A dict with a `content` list or with `structuredContent` is taken as one.
+- `error` is the text of a tool error, a result with `isError: true`.
+- `delay_seconds` alone delays the answer that the call would get anyway. Without it, an overridden call
+  is answered at once, even if the sample has `delaySeconds`.
+- The arguments have to be the ones your agent sends, as in samples. A second override of the same call
+  replaces the first.
+- A tool that is not in the contract is an error.
+
+For type checkers, the fixture is a `MockFactory` and returns a `MockHandle`. Import both from
+`mcp_understudy.pytest_plugin`. To turn the plugin off, run `pytest -p no:mcp-understudy`.
+
 ## Verify
 
 ```bash
@@ -231,8 +379,8 @@ worst. Dropping `destructiveHint: false` is therefore a breaking change.
 ### When to record again
 
 Record again when `verify` reports a change that is fine with you, and commit the new contract. The
-diff shows reviewers what they are agreeing to. Pass the same `--seed` file, since the saved
-responses are dropped without it.
+diff shows reviewers what they are agreeing to. Add [`--keep-samples`](#recording-again) or pass the
+same `--seed` file, since the saved responses are dropped otherwise.
 
 A new tool is only a warning, so `verify` passes unless you use `--strict`. Until you record again,
 the mock does not have that tool. A new version number alone is info and no reason to record again.
@@ -336,7 +484,7 @@ A server started by command runs with the Python, Node.js and packages that earl
 up:
 
 ```yaml
-      - uses: quant-vivek/mcp-understudy@v0.2.6
+      - uses: quant-vivek/mcp-understudy@v0.3.0
         env:
           API_KEY: ${{ secrets.API_KEY }}
         with:
@@ -419,6 +567,24 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+`record_contract` also takes `calls`, and returns the responses as the server sent them. Mask them
+before you save the contract:
+
+```python
+from mcp_understudy.redact import Masked, Redactor
+
+redactor = Redactor(names=["db_password"], patterns=[r"CUST-[0-9]+"])
+samples = []
+for sample in contract.samples:
+    result = redactor.redact(sample, sample.response)
+    if isinstance(result, Masked):  # Otherwise the call has to be left out.
+        samples.append(sample.model_copy(update={"response": result.response}))
+contract = contract.model_copy(update={"samples": samples})
+```
+
+`result.found` says how many values each rule masked. For a call that has to be left out, the result
+is a `Withheld`, and `result.where` says where the secret is.
 
 To repeat the sample calls as well, use `replay_contract` from `mcp_understudy.recorder` and
 `diff_replay` from `mcp_understudy.replay`. It runs only the calls to read-only tools, unless you

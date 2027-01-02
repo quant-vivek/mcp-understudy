@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -560,6 +561,66 @@ def test_json_says_what_was_replayed(mixed_samples: Path) -> None:
 # -- record ------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def sampled(tmp_path: Path) -> Path:
+    """A contract with a call to each of two tools, one of them changed by hand."""
+    seed, output = tmp_path / "seed.yaml", tmp_path / "sampled.json"
+    seed.write_text("calls:\n  - {tool: forecast, arguments: {city: Oslo}}\n  - {tool: fail}\n")
+    assert run("record", "-o", output, "--seed", seed, *SERVER).exit_code == 0
+    data = json.loads(output.read_text())
+    data["samples"][0] |= {"response": {"structuredContent": {"password": "x"}}, "delaySeconds": 9}
+    output.write_text(json.dumps(data))
+    return output
+
+
+def test_record_keeps_samples_without_running_them(sampled: Path) -> None:
+    before = load_contract(sampled).samples
+    result = run("record", "--keep-samples", "--no-redact", "-o", sampled, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert load_contract(sampled).samples == before
+    assert "Dropped" not in result.output
+
+
+def test_record_masks_the_samples_it_keeps(sampled: Path) -> None:
+    result = run("record", "--keep-samples", "-o", sampled, *SERVER)
+    assert result.exit_code == 0, result.output
+    first, _ = load_contract(sampled).samples
+    assert first.response.structured_content == {"password": "[redacted]"}
+    assert first.delay_seconds == 9
+
+
+def test_seeded_calls_replace_the_samples_that_are_kept(sampled: Path, tmp_path: Path) -> None:
+    seed = tmp_path / "more.yaml"
+    seed.write_text(
+        "calls:\n  - {tool: forecast, arguments: {city: Bergen}}\n"
+        "  - {tool: forecast, arguments: {city: Oslo}}\n"
+    )
+    result = run("record", "--keep-samples", "--seed", seed, "-o", sampled, *SERVER)
+    assert result.exit_code == 0, result.output
+    oslo, failed, bergen = load_contract(sampled).samples
+    assert oslo.delay_seconds is None
+    assert oslo.response.structured_content is not None
+    assert (failed.tool, bergen.arguments) == ("fail", {"city": "Bergen"})
+
+
+def test_samples_of_tools_that_are_gone_are_dropped(sampled: Path, tmp_path: Path) -> None:
+    other = _write(tmp_path / "other.json", tool("fail"))
+    command = ("record", "--keep-samples", "-o", sampled, MCP_UNDERSTUDY, "mock", other)
+    result = run(*command)
+    assert result.exit_code == 0, result.output
+    assert [sample.tool for sample in load_contract(sampled).samples] == ["fail"]
+    assert "no longer has their tools: forecast" in result.output
+
+
+def test_a_file_that_cannot_be_read_is_not_overwritten(tmp_path: Path) -> None:
+    output = tmp_path / "broken.json"
+    output.write_text("{")
+    assert run("record", "--keep-samples", "-o", output, *SERVER).exit_code == 2
+    assert output.read_text() == "{"
+    missing = tmp_path / "missing.json"
+    assert run("record", "--keep-samples", "-o", missing, *SERVER).exit_code == 0
+
+
 def test_record_with_a_seed_file(tmp_path: Path) -> None:
     seed, output = tmp_path / "seed.yaml", tmp_path / "new" / "contract.json"
     seed.write_text(
@@ -585,6 +646,171 @@ def test_record_keeps_everything_but_the_call_that_got_no_answer(tmp_path: Path)
     assert "1 sample call(s) got no usable answer and were left out" in result.stderr
     assert "refuse: this client cannot do that" in result.stderr
     assert [sample.tool for sample in load_contract(output).samples] == ["echo"]
+
+
+# Put together here, so that no scanner takes it for a real one.
+AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
+
+
+def _secretive_server(result: dict[str, Any], tool_fields: dict[str, Any] | None = None) -> Any:
+    """The command for a raw server whose tools return the given result."""
+    script = RAW_SERVER_SCRIPT.read_text()
+    for old, new in (
+        ('{"content": [{"type": "text", "text": "fine"}]}', repr(result)),
+        ('{"name": name, ', f'{{"name": name, **{tool_fields or {}!r}, '),
+        ('"this client cannot do that"', f'"no access with {AWS_KEY}"'),
+    ):
+        assert old in script
+        script = script.replace(old, new)
+    return sys.executable, "-c", script
+
+
+def _seed(tmp_path: Path, *calls: dict[str, Any]) -> Path:
+    path = tmp_path / "seed.json"
+    path.write_text(json.dumps({"calls": list(calls)}))
+    return path
+
+
+def _secrets() -> dict[str, Any]:
+    value = {"password": "hunter2", "pin": 1234, "note": f"key {AWS_KEY}, id C-77", "token": "t1"}
+    return {
+        "content": [{"type": "text", "text": json.dumps(value)}],
+        "structuredContent": value,
+    }
+
+
+def test_record_masks_secrets_by_default(tmp_path: Path) -> None:
+    path, server = tmp_path / "contract.json", _secretive_server(_secrets())
+    result = run("record", "--seed", _seed(tmp_path, {"tool": "echo"}), "-o", path, *server)
+    assert result.exit_code == 0, result.output
+    value = {"password": "[redacted]", "pin": 1234, "note": "key [redacted], id C-77"}
+    (sample,) = load_contract(path).samples
+    assert sample.response.structured_content == {**value, "token": "t1"}
+    assert json.loads(sample.response.content[0]["text"]) == {**value, "token": "t1"}  # type: ignore[arg-type]
+    for shown in (path.read_text(), result.output):
+        assert "hunter2" not in shown
+        assert AWS_KEY not in shown
+    assert "Masked 4 value(s): password (2), AWS access key (2)." in result.stdout
+    assert "check the file" in result.stdout
+
+    replayed = run("verify", "--replay", "--strict", "-c", path, *server)
+    assert replayed.exit_code == 0, replayed.output
+    assert "No drift" in replayed.output
+
+
+def test_record_masks_names_and_patterns_of_the_user(tmp_path: Path) -> None:
+    path, seed = tmp_path / "contract.json", _seed(tmp_path, {"tool": "echo"})
+    own = ("--redact", "PIN", "--redact", "token", "--redact-pattern", r"C-\d+")
+    result = run("record", "-s", seed, "-o", path, *own, *_secretive_server(_secrets()))
+    assert result.exit_code == 0, result.output
+    masked = {"password": "[redacted]", "pin": 0, "token": "[redacted]"}
+    note = "key [redacted], id [redacted]"
+    assert load_contract(path).samples[0].response.structured_content == {**masked, "note": note}
+    assert "PIN (2)" in result.stdout
+    assert "pattern 1 (2)" in result.stdout
+
+
+def test_record_without_the_built_in_rules(tmp_path: Path) -> None:
+    path, seed = tmp_path / "contract.json", _seed(tmp_path, {"tool": "echo"})
+    record = ("record", "-s", seed, "-o", path, "--no-redact")
+    result = run(*record, *_secretive_server(_secrets()))
+    assert result.exit_code == 0, result.output
+    assert (
+        load_contract(path).samples[0].response.structured_content
+        == (_secrets()["structuredContent"])
+    )
+    assert "Masked" not in result.output
+    assert run(*record, "--redact", "pin", *_secretive_server(_secrets())).exit_code == 0
+    assert load_contract(path).samples[0].response.structured_content == {
+        **_secrets()["structuredContent"],
+        "pin": 0,
+    }
+
+
+def test_record_leaves_out_calls_that_masking_would_break(tmp_path: Path) -> None:
+    path = tmp_path / "contract.json"
+    calls = (
+        {"tool": "echo", "arguments": {"password": "hunter2"}},
+        {"tool": "refuse", "arguments": {"api_key": "hunter2"}},
+        {"tool": "refuse"},
+        {"tool": "echo"},
+    )
+    server = _secretive_server({"content": [{"type": "text", "text": "fine"}]})
+    result = run("record", "--seed", _seed(tmp_path, *calls), "-o", path, *server)
+    assert result.exit_code == 1, result.output
+    assert [sample.arguments for sample in load_contract(path).samples] == [{}]
+    assert result.stderr.splitlines() == [
+        "1 sample call(s) got no usable answer and were left out:",
+        "  refuse: no access with [redacted]",
+        "2 sample call(s) were left out, because they would not work with a masked value:",
+        "  echo: password in the arguments",
+        "  refuse: api_key in the arguments",
+    ]
+    assert "hunter2" not in result.output + path.read_text()
+
+    server = _secretive_server({"structuredContent": {AWS_KEY: 1}, "content": []})
+    result = run("record", "--seed", _seed(tmp_path, {"tool": "echo"}), "-o", path, *server)
+    assert result.exit_code == 1, result.output
+    assert load_contract(path).samples == []
+    assert "  echo: AWS access key in the name of a field" in result.stderr
+    assert AWS_KEY not in result.output + path.read_text()
+
+
+@pytest.mark.parametrize(("limit", "is_reported"), [(7, True), (20, False)])
+def test_record_reports_masked_results_that_do_not_fit_the_schema(
+    limit: int, is_reported: bool, tmp_path: Path
+) -> None:
+    password = {"type": "string", "maxLength": limit}
+    # Python cannot read the pattern. The mock logs that, but here it would only confuse.
+    properties = {"password": password, "other": {"pattern": r"\p{L}"}}
+    schema = {"type": "object", "properties": properties}
+    server = _secretive_server(
+        {"content": [], "structuredContent": {"password": "hunter2"}}, {"outputSchema": schema}
+    )
+    path, seed = tmp_path / "contract.json", _seed(tmp_path, {"tool": "echo"})
+    # In a process of its own, because pytest changes what happens to log messages.
+    command = [MCP_UNDERSTUDY, "record", "--seed", str(seed), "-o", str(path), *server]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    message = "1 masked result(s) do not fit the output schema of the tool"
+    assert (message in result.stdout) == is_reported
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (("--redact-pattern", "ok", "--redact-pattern", "["), "pattern 2 is not a valid regular"),
+        (("--redact", "_"), "cannot be the name of a field"),
+    ],
+)
+def test_record_with_rules_that_make_no_sense(
+    options: tuple[str, ...], message: str, tmp_path: Path
+) -> None:
+    path, seed = tmp_path / "contract.json", _seed(tmp_path, {"tool": "echo"})
+    # It is reported before any call runs.
+    result = run("record", "--seed", seed, "-o", path, *options, "no-such-command")
+    _assert_one_line_error(result, message)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "options", [("--redact", "x"), ("--redact-pattern", "x"), ("--no-redact",)], ids=" ".join
+)
+def test_masking_options_need_a_seed_file(options: tuple[str, ...], tmp_path: Path) -> None:
+    result = run("record", "-o", tmp_path / "contract.json", *options, *SERVER)
+    assert result.exit_code == 2
+    # CI has colours, which start and end even within a word.
+    assert "--seed" in re.sub(r"\x1b\[[\d;]*m", "", result.stderr)
+
+
+def test_masking_options_after_the_server_give_a_warning(tmp_path: Path) -> None:
+    path = tmp_path / "contract.json"
+    script = f"import runpy; runpy.run_path({RAW_SERVER[1]!r}, run_name='__main__')"
+    options = ("--redact=x", "--redact-pattern", "x", "--no-redact")
+    result = run("record", "-o", path, sys.executable, "-c", script, *options)
+    assert result.exit_code == 0, result.output
+    assert "warning: --redact, --redact-pattern, --no-redact came after" in result.stderr
 
 
 def test_record_passes_on_named_environment_variables(
