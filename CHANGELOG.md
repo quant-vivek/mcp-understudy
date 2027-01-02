@@ -5,6 +5,12 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- A pytest plugin. The fixture `mcp_mock` serves a contract to your agent for one test, lists the calls
+  it received, and can override the answer to a single call, as a user asked.
+- `python -m mcp_understudy` does the same as the `mcp-understudy` command.
+
 ## [0.2.6] - 2027-01-01
 
 The log of the mock shows what happened to delayed calls, as a user asked. Contracts recorded with

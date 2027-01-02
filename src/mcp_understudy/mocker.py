@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import re
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Final
 
@@ -43,6 +44,7 @@ from mcp_understudy.models import (
     JsonObject,
     ToolCall,
     ToolContract,
+    ToolResponse,
     describe_validation_error,
 )
 
@@ -69,6 +71,15 @@ class MockError(RuntimeError):
     """The contract cannot be served."""
 
 
+@dataclass(frozen=True)
+class Override:
+    """How to answer one call, in place of what the contract says."""
+
+    response: ToolResponse | None
+    """``None`` keeps the usual answer, and changes only the delay."""
+    delay_seconds: float = 0
+
+
 class MockServer:
     """Answers MCP requests from a contract.
 
@@ -76,16 +87,24 @@ class MockServer:
     contract that cannot be served fails there and not in the middle of an agent's test run.
 
     With ``strict``, requests that have no recorded answer get an error, not a made-up answer.
+
+    ``on_call`` is told about each tool call before it is checked, and may override the answer.
     """
 
-    def __init__(self, contract: Contract, *, strict: bool = False) -> None:
+    def __init__(
+        self,
+        contract: Contract,
+        *,
+        strict: bool = False,
+        on_call: Callable[[ToolCall], Override | None] | None = None,
+    ) -> None:
         self._contract = contract
         self._strict = strict
+        self._on_call = on_call
         self._tools = {tool.name: _MockTool(tool, strict=strict) for tool in contract.tools}
         try:
             self._samples = {
-                sample.key: _sdk.build_unchanged("tools/call", _dump(sample.response))
-                for sample in contract.samples
+                sample.key: build_response(sample.response) for sample in contract.samples
             }
             self._delays = {sample.key: sample.delay_seconds for sample in contract.samples}
             self._listings = {
@@ -139,13 +158,19 @@ class MockServer:
 
     async def _call_tool(self, params: JsonObject) -> Any:  # noqa: ANN401
         call = ToolCall(tool=str(params["name"]), arguments=mapping(params, "arguments"))
+        override = self._on_call(call) if self._on_call else None
         tool = self._tools.get(call.tool)
         if tool is None:
             raise _sdk.protocol_error(_sdk.INVALID_PARAMS, f"Unknown tool: {call.tool}")
-        if (golden := self._samples.get(call.key)) is not None:
-            if delay := self._delays[call.key]:
-                await _wait(call, delay)
-            return golden
+        answer, delay = self._samples.get(call.key), self._delays.get(call.key)
+        if override is not None:
+            delay = override.delay_seconds
+            if override.response is not None:
+                answer = build_response(override.response)
+        if delay:
+            await _wait(call, delay)
+        if answer is not None:
+            return answer
         return _sdk.build_result("tools/call", tool.respond(call.arguments))
 
     async def _read_resource(self, params: JsonObject) -> Any:  # noqa: ANN401
@@ -196,13 +221,18 @@ async def serve_stdio(contract: Contract, *, strict: bool = False) -> None:
 
 
 def create_http_app(
-    contract: Contract, *, local_only: bool = True, strict: bool = False
+    contract: Contract,
+    *,
+    local_only: bool = True,
+    strict: bool = False,
+    on_call: Callable[[ToolCall], Override | None] | None = None,
 ) -> Starlette:
     """Create an ASGI app that serves a contract over Streamable HTTP at ``HTTP_PATH``.
 
     With ``local_only``, requests must be addressed to this machine by its loopback name.
+    ``on_call`` is the one of ``MockServer``.
     """
-    server = MockServer(contract, strict=strict).build()
+    server = MockServer(contract, strict=strict, on_call=on_call).build()
     endpoint = _sdk.HttpEndpoint(server, local_only=local_only)
     return Starlette(
         routes=[Route(HTTP_PATH, endpoint=endpoint)], lifespan=lambda _app: endpoint.run()
@@ -233,7 +263,7 @@ class _MockTool:
         """Answer a call that has no golden response."""
         if problem := next(self._input_errors(arguments), None):
             if serious := next(self._input_errors_with_defaults(arguments), None):
-                return _error_result(f"Input validation error: {serious}")
+                return error_result(f"Input validation error: {serious}")
             logger.warning(
                 "tool %s: accepting a call although %s, because it has a default. "
                 "Some servers reject such calls",
@@ -249,7 +279,7 @@ class _MockTool:
         return self._fallback
 
     def _refusal(self) -> JsonObject:
-        return _error_result(
+        return error_result(
             f"[mcp-understudy mock] no response was recorded for {self._name} with these "
             "arguments. Add the call to a seed file and record again."
         )
@@ -263,7 +293,7 @@ class _MockTool:
         try:
             value = synthesize(schema)
         except SynthesisError as error:
-            return _error_result(
+            return error_result(
                 f"[mcp-understudy mock] cannot make up a response for {self._name} ({error}). "
                 "Record a sample call with these arguments instead."
             )
@@ -290,15 +320,31 @@ async def _wait(call: ToolCall, delay: float) -> None:
     logger.info("%s: answering %s after %gs", request, arguments, delay)
 
 
+def build_response(response: ToolResponse) -> Any:  # noqa: ANN401
+    """The SDK's result for a response, which the client gets just as it is.
+
+    Raises:
+        ValidationError: It is not a tool result for the installed SDK.
+    """
+    return _sdk.build_unchanged("tools/call", _dump(response))
+
+
+def structured_result(value: JsonValue) -> JsonObject:
+    """A tool result with structured content, and the same as text for clients that need that."""
+    text = json.dumps(value, ensure_ascii=False)
+    return {"content": [{"type": "text", "text": text}], "structuredContent": value}
+
+
+def error_result(message: str) -> JsonObject:
+    """The result of a tool that failed."""
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
 def _never_recorded(subject: str) -> Exception:
     """Log and build the error for a request that strict mode has no answer to."""
     logger.warning("%s are never recorded, returning an error", subject)
     message = f"[mcp-understudy mock] {subject} are never recorded, and strict mode makes none up"
     return _sdk.protocol_error(_sdk.INTERNAL_ERROR, message)
-
-
-def _error_result(message: str) -> JsonObject:
-    return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
 def _dump(model: BaseModel) -> JsonObject:

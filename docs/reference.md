@@ -3,7 +3,7 @@
 The details behind the [README](../README.md).
 
 - [Record](#record) and [seed files](#seed-files)
-- [Mock](#mock), and [samples written by hand](#samples-written-by-hand)
+- [Mock](#mock), [samples written by hand](#samples-written-by-hand) and [the pytest fixture](#the-pytest-fixture)
 - [Verify](#verify), its [exit codes](#exit-codes), [the report](#reading-the-report) and [`--replay`](#replaying-sample-calls)
 - [What counts as drift](#what-counts-as-drift) and [changed descriptions](#changed-descriptions)
 - [SDK versions](#sdk-versions)
@@ -145,6 +145,52 @@ mcp-understudy: tool list_orders, request 1: not answering {"cursor": "page-2"},
 After `request` comes the JSON-RPC id that the client gave to the call, so you can tell calls
 with the same arguments apart. Each connection counts for itself, so two clients can use the same id.
 The first call is not always request 1, so take the id from the line that says the call is waiting.
+
+### The pytest fixture
+
+Installing `mcp-understudy` gives pytest the fixture `mcp_mock`. It serves a contract over HTTP for as
+long as the test runs:
+
+```python
+def test_second_page_fails(mcp_mock):
+    orders = mcp_mock("mcp-understudy.json")
+    orders.override("list_orders", {"cursor": "page-2"}, error="timeout")
+    run_agent(orders.url)
+    assert orders.calls[0].tool == "list_orders"
+```
+
+`mcp_mock(path, strict=True)` looks for a relative path next to the test file first, and then in the
+root folder of pytest. It is strict by default, unlike the `mock` command. A test can start several
+mocks. It can be async, and the agent can run in another process.
+
+- **`url`** is the address of the mock.
+- **`calls`** lists the tool calls received so far, in order. Each has a `tool` and `arguments`. Calls
+  of unknown tools and calls with invalid arguments are in the list too.
+- **`override(tool, arguments, ...)`** changes the answer to one call, recorded or not. The file stays
+  as it is.
+- **`command`** is a list with the command and arguments that serve the same contract over stdio, for
+  an agent that starts its server itself. Overrides and `calls` do not work there, because that is
+  another server.
+
+An override takes `result` or `error`, and optionally `delay_seconds`:
+
+```python
+orders.override("list_orders", {}, result={"orders": [], "nextCursor": None})
+orders.override("list_orders", {"cursor": "page-2"}, error="timeout", delay_seconds=3)
+orders.override("list_orders", {"cursor": "page-3"}, delay_seconds=60)
+```
+
+- `result` is the structured content, which the mock also sends as text. For anything else, give a full
+  tool result. A dict with a `content` list or with `structuredContent` is taken as one.
+- `error` is the text of a tool error, a result with `isError: true`.
+- `delay_seconds` alone delays the answer that the call would get anyway. Without it, an overridden call
+  is answered at once, even if the sample has `delaySeconds`.
+- The arguments have to be the ones your agent sends, as in samples. A second override of the same call
+  replaces the first.
+- A tool that is not in the contract is an error.
+
+For type checkers, the fixture is a `MockFactory` and returns a `MockHandle`. Import both from
+`mcp_understudy.pytest_plugin`. To turn the plugin off, run `pytest -p no:mcp-understudy`.
 
 ## Verify
 
