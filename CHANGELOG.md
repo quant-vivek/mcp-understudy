@@ -218,7 +218,8 @@ The first release, published as `mcp-drift-check` with the command `mcp-drift`.
 - Support for stdio, Streamable HTTP and SSE, for versions 1 (from 1.24) and 2 of the `mcp` SDK, and
   for Python 3.11 and later.
 
-[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.2.6...main
+[Unreleased]: https://github.com/quant-vivek/mcp-understudy/compare/v0.3.0...main
+[0.3.0]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.3.0
 [0.2.6]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.6
 [0.2.5]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.5
 [0.2.4]: https://github.com/quant-vivek/mcp-understudy/releases/tag/v0.2.4
