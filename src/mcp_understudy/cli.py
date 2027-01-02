@@ -49,6 +49,8 @@ from mcp_understudy.models import (
 from mcp_understudy.recorder import (
     DEFAULT_START_TIMEOUT,
     DEFAULT_TIMEOUT,
+    CallFailure,
+    CallSkipped,
     HttpTarget,
     RecordError,
     StdioTarget,
@@ -67,7 +69,7 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from mcp_understudy.differ import Change, DriftReport
-    from mcp_understudy.models import SampleCall
+    from mcp_understudy.models import JsonObject, SampleCall
     from mcp_understudy.recorder import ReplayOutcome
 
 EXIT_INCOMPLETE: Final = 1
@@ -178,6 +180,7 @@ _MISPLACED: Final = frozenset(
         "--redact",
         "--redact-pattern",
         "--replay",
+        "--replay-all",
         "--seed",
         "--strict",
     }
@@ -455,8 +458,15 @@ def verify(
         bool,
         typer.Option(
             "--replay",
-            help="Also repeat the recorded sample calls, and compare the shape of the results. "
-            "They really run, side effects included.",
+            help="Also repeat the recorded sample calls to tools that are marked as read-only, and "
+            "compare the shape of the results. They really run.",
+        ),
+    ] = False,
+    replay_all: Annotated[
+        bool,
+        typer.Option(
+            "--replay-all",
+            help="Like --replay, but for all tools, side effects included.",
         ),
     ] = False,
     as_json: Annotated[
@@ -478,14 +488,17 @@ def verify(
     try:
         baseline = load_contract(contract)
         recorded_over = baseline.server.protocol_version
+        replay = replay or replay_all
         repeated = baseline if replay else baseline.model_copy(update={"samples": []})
-        current, outcomes = asyncio.run(replay_contract(server, repeated, timeout=timeout))
+        current, outcomes = asyncio.run(
+            replay_contract(server, repeated, timeout=timeout, replay_all=replay_all)
+        )
     except (ContractError, RecordError) as error:
         _fail(error)
 
     report = diff_contracts(baseline, current, description_threshold=description_threshold)
     if replay:
-        _print_replayed(outcomes)
+        _print_replayed(baseline, outcomes)
         report = report.including(diff_replay(baseline, outcomes))
     exit_code = report.exit_code(strict=strict)
     if exit_code and recorded_over and not _sdk.can_speak(recorded_over):
@@ -497,7 +510,8 @@ def verify(
             "the contract again here. Both SDK versions can check that one."
         )
     if as_json:
-        typer.echo(_report_json(report, exit_code=exit_code))
+        replayed = _describe_replay(baseline, outcomes) if replay else None
+        typer.echo(_report_json(report, replayed, exit_code=exit_code))
     else:
         _print_report(report, failed=exit_code != 0)
     raise typer.Exit(exit_code)
@@ -716,13 +730,14 @@ def _summary(contract: Contract) -> str:
     return f"{escape_invisible(contract.server.name)} ({', '.join(parts)})"
 
 
-def _report_json(report: DriftReport, *, exit_code: int) -> str:
+def _report_json(report: DriftReport, replayed: JsonObject | None = None, *, exit_code: int) -> str:
     """The report as JSON in visible ASCII, which is safe to print whatever the server sent."""
     data = {
         "formatVersion": REPORT_FORMAT_VERSION,
         "failed": exit_code != 0,
         "exitCode": exit_code,
         "counts": {severity: len(report.of(severity)) for severity in Severity},
+        "replay": replayed,
         "changes": [asdict(change) for change in report.changes],
     }
     # A server can send NaN and infinities, which are not JSON. They become strings.
@@ -733,18 +748,42 @@ def _report_json(report: DriftReport, *, exit_code: int) -> str:
     return text.replace("##", "#\\u0023")
 
 
-def _print_replayed(outcomes: list[ReplayOutcome]) -> None:
-    """Say how many sample calls were made."""
-    replayed = sum(outcome is not None for outcome in outcomes)
-    message = f"Replayed {replayed} of {len(outcomes)} sample calls."
+def _describe_replay(baseline: Contract, outcomes: list[ReplayOutcome]) -> JsonObject:
+    """What the JSON report says about the sample calls, apart from changes in their results."""
+    skipped: list[JsonValue] = [
+        {"path": f"samples[{index}]", "tool": sample.tool}
+        for index, (sample, outcome) in enumerate(zip(baseline.samples, outcomes, strict=True))
+        if isinstance(outcome, CallSkipped)
+    ]
+    return {"samples": len(outcomes), "replayed": _count_replayed(outcomes), "skipped": skipped}
+
+
+def _count_replayed(outcomes: list[ReplayOutcome]) -> int:
+    return sum(isinstance(outcome, (ToolResponse, CallFailure)) for outcome in outcomes)
+
+
+def _print_replayed(baseline: Contract, outcomes: list[ReplayOutcome]) -> None:
+    """Say how many sample calls were made, and why others were not."""
     if not outcomes:
-        message = (
-            "Nothing was replayed: the contract has no sample calls. Use record --seed to add some."
+        _say(
+            "Nothing was replayed: the contract has no sample calls. "
+            "Use record --seed to add some.",
+            style="yellow",
         )
-    elif replayed < len(outcomes):
-        message += " The server no longer has the tools of the others."
-    style = "none" if outcomes and replayed == len(outcomes) else "yellow"
-    _say(message, style=style)
+        return
+    replayed = _count_replayed(outcomes)
+    message = f"Replayed {replayed} of {len(outcomes)} sample calls."
+    if gone := sum(outcome is None for outcome in outcomes):
+        message += f" Left out {gone}, because the server no longer has their tools."
+    pairs = zip(baseline.samples, outcomes, strict=True)
+    if skipped := [sample.tool for sample, outcome in pairs if isinstance(outcome, CallSkipped)]:
+        names = list(dict.fromkeys(skipped))
+        shown = ", ".join([*names[:_MAX_NAMES], *(["…"] if len(names) > _MAX_NAMES else [])])
+        message += (
+            f" Skipped {len(skipped)}, because their tools are not marked as read-only: "
+            f"{escape_invisible(shown)}. Use --replay-all to run those too, side effects included."
+        )
+    _say(message, style="none" if replayed == len(outcomes) else "yellow")
 
 
 def _print_report(report: DriftReport, *, failed: bool) -> None:

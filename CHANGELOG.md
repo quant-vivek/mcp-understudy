@@ -12,12 +12,19 @@ The notable changes in each release. The format is based on
   `--no-redact` turns off the built-in rules. Masking can miss things, so still check the file. See
   [masking secrets](docs/reference.md#masking-secrets).
 - `mcp_understudy.redact` does the same for use as a library.
+- `verify --json` says how many sample calls were replayed, and which were skipped.
+- The reference says when to record again, that there is no built-in OAuth login, and that a recorded
+  call with an expired argument, such as a cursor, fails when it is replayed.
 
 ### Changed
 
 - `record --seed` leaves out a call that has a secret in its arguments, since the mock could not
   recognise it with a masked one. It says so and exits with 1. Use `--no-redact` to save such a call
   as it is.
+- `verify --replay` repeats only the calls to tools that are marked as read-only, both in the
+  contract and by the server now, and names the tools it skipped. Before, it repeated every call,
+  side effects included. The new `--replay-all` still does that. In the GitHub Action, that is
+  `replay: all`. In the library, it is `replay_contract(..., replay_all=True)`.
 
 ## [0.2.6] - 2027-01-01
 

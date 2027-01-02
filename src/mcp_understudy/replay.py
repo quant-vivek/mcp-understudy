@@ -27,6 +27,7 @@ from mcp_understudy._schema import (
 )
 from mcp_understudy.differ import Change, ChangeKind, Severity
 from mcp_understudy.models import ToolResponse
+from mcp_understudy.recorder import CallSkipped
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -52,7 +53,7 @@ def diff_replay(baseline: Contract, outcomes: Sequence[ReplayOutcome]) -> list[C
     schemas = {tool.name: tool.output_schema for tool in baseline.tools}
     changes: list[Change] = []
     for index, (sample, outcome) in enumerate(zip(baseline.samples, outcomes, strict=True)):
-        if outcome is not None:
+        if outcome is not None and not isinstance(outcome, CallSkipped):
             differ = _SampleDiffer(sample, f"samples[{index}]", schemas[sample.tool])
             changes.extend(differ.diff(outcome))
     return changes
