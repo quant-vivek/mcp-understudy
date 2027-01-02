@@ -7,6 +7,11 @@ The notable changes in each release. The format is based on
 
 ### Added
 
+- `capture` stands between your agent and the real server, and adds each tool call of the agent to the
+  contract. So you need no seed file. Calls that the contract has already are not changed. See
+  [saving the calls of your agent](docs/reference.md#saving-the-calls-of-your-agent).
+- `record --keep-samples` records what the server declares now, and keeps the sample calls that the
+  file has already.
 - `record --seed` masks passwords, API keys and other common secrets in the responses before it saves
   them, and says how many. `--redact` and `--redact-pattern` add fields and patterns of your own, and
   `--no-redact` turns off the built-in rules. Masking can miss things, so still check the file. See
