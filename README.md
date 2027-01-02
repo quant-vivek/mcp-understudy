@@ -29,6 +29,12 @@ description.
 
 It is a Python command and library. There is no broker or service to run.
 
+**What about values that change every time, such as timestamps and ids?** They are not drift.
+`verify` calls no tools unless you ask for it. With
+[`--replay`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#replaying-sample-calls)
+it repeats recorded calls, and compares which fields there are and the type of each, but never the
+values. The mock always gives the recorded answer, so a test sees the same values on every run.
+
 **Tested with real servers:** version 0.2.3 recorded, checked and mocked 115 popular public servers,
 among them those for Playwright, Chrome DevTools, MongoDB, Notion, GitLab, Sentry, AWS and Azure.
 Most were tested on what they declare, and only a few harmless tools were called. Seven more could
