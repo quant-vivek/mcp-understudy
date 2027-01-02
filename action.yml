@@ -17,8 +17,8 @@ inputs:
     default: "false"
   replay:
     description: >
-      Set to true to also repeat the recorded sample calls and compare the shape of the results.
-      The calls really run, side effects included.
+      Set to true to also repeat the recorded sample calls to tools that are marked as read-only,
+      and compare the shape of the results. Set to all to repeat every call, side effects included.
     default: "false"
   description-threshold:
     description: Report changed descriptions as info up to this drift score, from 0 to 1.
