@@ -144,7 +144,8 @@ mcp-understudy record --seed seed.yaml --redact db_password --redact-pattern "CU
   [Python regular expression](https://docs.python.org/3/library/re.html#regular-expression-syntax).
   Both can be repeated. A pattern is applied to each text and number by itself, and everything it
   matches is masked. Some patterns take forever on some texts. If `record` hangs, stop it with Ctrl-C:
-  nothing is saved then.
+  nothing is saved then. With `capture`, your agent waits as long as the pattern takes, so try it with
+  `record` first.
 - `--no-redact` turns off the built-in names and formats. Your own still apply.
 - Masked text becomes `[redacted]`, numbers become 0 and booleans `false`. In a field that is masked by
   name, this goes for everything inside it. Types and fields stay the same, so

@@ -3,8 +3,9 @@
 Messages are passed on as they are, including those that this package knows nothing about, so the
 agent deals with the real server. The calls end up as samples in a contract that exists already.
 
-The agent always comes first. Whatever goes wrong with saving a call is logged, and neither holds up
-nor ends the connection.
+The agent comes first. It gets each answer before the call is saved, and whatever goes wrong with
+saving is logged and does not end the connection. Only a slow redaction pattern of the user's own
+can hold up later messages. A thread would not help, since Python runs nothing else meanwhile.
 """
 
 from __future__ import annotations
