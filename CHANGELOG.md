@@ -5,6 +5,19 @@ The notable changes in each release. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- `verify --replay` repeats only the calls to tools that are marked as read-only, both in the
+  contract and by the server now, and names the tools it skipped. Before, it repeated every call,
+  side effects included. The new `--replay-all` still does that. In the GitHub Action, that is
+  `replay: all`. In the library, it is `replay_contract(..., replay_all=True)`.
+
+### Added
+
+- `verify --json` says how many sample calls were replayed, and which were skipped.
+- The reference says when to record again, that there is no built-in OAuth login, and that a recorded
+  call with an expired argument, such as a cursor, fails when it is replayed.
+
 ## [0.2.6] - 2027-01-01
 
 The log of the mock shows what happened to delayed calls, as a user asked. Contracts recorded with

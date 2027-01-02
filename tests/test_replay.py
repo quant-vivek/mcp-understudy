@@ -13,6 +13,7 @@ from mcp_understudy import Change, ChangeKind, Contract, Severity, _sdk, recorde
 from mcp_understudy.models import ToolCall, ToolResponse
 from mcp_understudy.recorder import (
     CallFailure,
+    CallSkipped,
     RecordError,
     StdioTarget,
     record_contract,
@@ -284,7 +285,7 @@ def _samples(*names: str) -> Contract:
 async def test_an_unchanged_server_replays_without_changes() -> None:
     calls = [ToolCall(tool="forecast", arguments={"city": "Oslo"}), ToolCall(tool="fail")]
     baseline = await record_contract(LOCAL, calls=calls)
-    current, outcomes = await replay_contract(LOCAL, baseline)
+    current, outcomes = await replay_contract(LOCAL, baseline, replay_all=True)
     assert current.tools == baseline.tools
     assert outcomes == [sample.response for sample in baseline.samples]
     assert diff_replay(baseline, outcomes) == []
@@ -309,8 +310,34 @@ async def test_a_changed_result_behind_the_same_declaration(tmp_path: Path) -> N
     ]
 
 
+@pytest.mark.parametrize(
+    ("recorded", "now", "runs"),
+    [
+        ({"readOnlyHint": True}, {"readOnlyHint": True}, True),
+        # Neither an edited contract nor the server alone can declare a call safe.
+        ({"readOnlyHint": True}, {"readOnlyHint": False}, False),
+        ({"readOnlyHint": False}, {"readOnlyHint": True}, False),
+        ({"readOnlyHint": True}, None, False),
+        (None, {"readOnlyHint": True}, False),
+        ({"destructiveHint": False, "idempotentHint": True}, {"destructiveHint": False}, False),
+        (None, None, False),
+    ],
+)
+async def test_only_calls_to_read_only_tools_are_repeated(
+    tmp_path: Path, recorded: Any, now: Any, runs: bool
+) -> None:
+    samples = [{"tool": "t", "response": answer(text("ok"))}]
+    path = tmp_path / "now.json"
+    save_contract(contract(tools=[tool(annotations=now)], samples=samples), path)
+    baseline = contract(tools=[tool(annotations=recorded)], samples=samples)
+    target = StdioTarget(MCP_UNDERSTUDY, ("mock", str(path)))
+    _, (outcome,) = await replay_contract(target, baseline)
+    assert isinstance(outcome, ToolResponse if runs else CallSkipped)
+    assert diff_replay(baseline, [outcome]) == []
+
+
 async def test_replay_goes_on_after_a_protocol_error_and_skips_missing_tools() -> None:
-    _, outcomes = await replay_contract(FAULTY, _samples("refuse", "gone", "ok"))
+    _, outcomes = await replay_contract(FAULTY, _samples("refuse", "gone", "ok"), replay_all=True)
     failure, skipped, fine = outcomes
     assert failure == CallFailure("not today")
     assert skipped is None
@@ -324,7 +351,7 @@ async def test_recording_still_stops_at_a_protocol_error() -> None:
 
 async def test_a_server_that_goes_away_is_not_a_finding() -> None:
     with pytest.raises(RecordError, match="calling crash failed: Connection closed"):
-        await replay_contract(FAULTY, _samples("crash", "ok"))
+        await replay_contract(FAULTY, _samples("crash", "ok"), replay_all=True)
 
 
 async def test_unusable_answers_are_failures_of_the_call() -> None:
@@ -338,8 +365,9 @@ async def test_unusable_answers_are_failures_of_the_call() -> None:
             pass
 
     connection: Any = Connection()
-    baseline = _samples("asks", "malformed")
-    asks, malformed = await recorder._replay(connection, baseline.samples, {"asks", "malformed"})
+    names = {"asks", "malformed"}
+    baseline = _samples(*sorted(names))
+    asks, malformed = await recorder._replay(connection, baseline.samples, names, names)
     assert isinstance(asks, CallFailure)
     assert "user input" in asks.message
     assert isinstance(malformed, CallFailure)

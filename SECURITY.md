@@ -19,9 +19,10 @@ credentials and private data.
 - **It runs the server commands you give it.** `record` and `verify` start the command with your
   permissions, and there is no sandbox. Use only servers that you trust. Take care in CI, where a
   pull request may be able to change the command or the server's code.
-- **`record --seed` and `verify --replay` really call tools**, side effects included. `--replay`
-  repeats the calls that are stored in the contract, so check a contract from somebody else before
-  you replay it.
+- **`record --seed` and `verify --replay-all` really call tools**, side effects included. `--replay`
+  calls only tools that both the contract and the server mark as read-only, which the server may get
+  wrong. Both repeat the calls that are stored in the contract, so check a contract from somebody
+  else before you replay it.
 - **Contracts can hold recorded responses**, exactly as the server sent them, along with the
   arguments of the calls. Check them for private data and credentials before you commit or share
   them.

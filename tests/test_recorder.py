@@ -689,7 +689,7 @@ async def test_answers_that_repeat_credentials_are_cleaned(refusing_address: str
     )
     sample = {"tool": "echo", "response": {}}
     baseline = Contract.model_validate({**recorded.model_dump(), "samples": [sample]})
-    _, (outcome,) = await replay_contract(target, baseline)
+    _, (outcome,) = await replay_contract(target, baseline, replay_all=True)
     assert isinstance(outcome, recorder.CallFailure)
     for reason in (*reasons, outcome.message):
         assert reason.startswith("bad *** in ")
