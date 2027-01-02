@@ -401,7 +401,7 @@ def test_fails(mcp_mock):
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(["*on purpose*"])
     result.stdout.no_fnmatch_line("*Traceback*")
-    result.stdout.no_fnmatch_line("*Captured log teardown*")
+    result.stdout.no_fnmatch_line("ERROR *")
     urls = (project.path / "urls.txt").read_text(encoding="utf-8").split()
     assert len(urls) == 2
     assert not any(_is_listening(url) for url in urls)
