@@ -57,6 +57,9 @@ _STAND_INS_FOR_STATUS: Final = frozenset(
     {"Server returned an error response", "Not Found", "Session terminated", "Connection closed"}
 )
 
+# For a connection without a limit to how long an answer may take.
+_CONNECT_TIMEOUT: Final = 60.0
+
 _MAX_STRAY_LINES: Final = 8
 _MAX_LOG_LINES: Final = 20
 
@@ -405,7 +408,7 @@ def _is_answer(item: Any) -> bool:
 
 @asynccontextmanager
 async def sse_transport(
-    url: str, headers: Mapping[str, str], timeout: float, errors: HttpErrors
+    url: str, headers: Mapping[str, str], timeout: float | None, errors: HttpErrors
 ) -> AsyncIterator[Any]:
     """Connect to a server that uses the older HTTP+SSE transport."""
     sse: Any = import_module("mcp.client.sse")
@@ -417,7 +420,7 @@ async def sse_transport(
     transport: Transport = sse.sse_client(
         url,
         headers=dict(headers),
-        timeout=timeout,
+        timeout=timeout or _CONNECT_TIMEOUT,
         sse_read_timeout=timeout,
         httpx_client_factory=create_client,
     )
@@ -678,3 +681,125 @@ class HttpEndpoint:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         await self._manager.handle_request(scope, receive, send)
+
+
+# --------------------------------------------------------------------------------------
+# Passing messages on
+# --------------------------------------------------------------------------------------
+
+_PROTOCOL_VERSION_KEY: Final = "io.modelcontextprotocol/protocolVersion"
+
+
+@asynccontextmanager
+async def stdio_server() -> AsyncIterator[Any]:
+    """The streams of a client that talks to this process over stdin and stdout."""
+    stdio: Any = import_module("mcp.server.stdio")
+    async with stdio.stdio_server() as (read, write):
+        try:
+            yield read, write
+        finally:
+            await write.aclose()  # The SDK waits for that, and would never return.
+
+
+@asynccontextmanager
+async def open_stdio_transport(
+    command: str, args: list[str], env: Mapping[str, str], cwd: str | None
+) -> AsyncIterator[Any]:
+    """Like ``stdio_transport``, but the server writes straight to the stderr of this process."""
+    stdio: Any = import_module("mcp.client.stdio")
+    parameters = stdio.StdioServerParameters(
+        command=command, args=args, env=dict(env), cwd=cwd, encoding_error_handler="replace"
+    )
+    with _without_default_logging():
+        async with _relay(stdio.stdio_client(parameters, errlog=sys.stderr)) as streams:
+            yield streams
+
+
+def message_data(item: Any) -> JsonObject:
+    """What a message from a transport says, as it is on the wire."""
+    data: JsonObject = item.message.model_dump(by_alias=True, mode="json", exclude_unset=True)
+    return data
+
+
+def build_message(data: JsonObject) -> Any:
+    """The opposite of ``message_data``."""
+    message: Any = import_module("mcp.shared.message")
+    if IS_V2:
+        return message.SessionMessage(_types.jsonrpc_message_adapter.validate_python(data))
+    return message.SessionMessage(_types.JSONRPCMessage.model_validate(data))
+
+
+@contextmanager
+def ignoring_closed_streams() -> Iterator[None]:
+    """Take a stream that was closed for the end of the conversation."""
+    with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream):
+        yield
+
+
+def is_out_of_reach(data: JsonObject) -> bool:
+    """Whether the installed SDK cannot send a request to a server over HTTP.
+
+    A client of the newest protocol first asks for ``server/discover``. Version 1 does not send the
+    headers that go with it, so the server refuses it, and version 1 then ends the connection.
+    """
+    return not IS_V2 and data.get("method") == "server/discover" and "id" in data
+
+
+def refusal(data: JsonObject) -> Any:
+    """The answer to a request that the server does not know, after which clients try another."""
+    error: JsonObject = {"code": METHOD_NOT_FOUND, "message": f"Method not found: {data['method']}"}
+    return build_message({"jsonrpc": "2.0", "id": data["id"], "error": error})
+
+
+class HeaderStamp:
+    """Adds the HTTP headers that the protocol wants on a message.
+
+    Version 2 of the SDK leaves that to its client session, which is not there when messages are
+    only passed on. Version 1 does it in the transport.
+    """
+
+    def __init__(self) -> None:
+        self._negotiated: str | None = None
+        self._parameters: dict[str, Any] = {}
+
+    def on_answer(self, method: str, result: JsonObject) -> None:
+        """Learn from the answer to an earlier request."""
+        if method == "initialize" and isinstance(result.get("protocolVersion"), str):
+            self._negotiated = str(result["protocolVersion"])
+        tools = result.get("tools")
+        if IS_V2 and method == "tools/list" and isinstance(tools, list):
+            inbound: Any = import_module("mcp.shared.inbound")
+            for tool in tools:
+                if not isinstance(tool, dict):
+                    continue
+                schema = tool.get("inputSchema")
+                if inbound.find_invalid_x_mcp_header(schema) is None:
+                    self._parameters[str(tool.get("name"))] = inbound.x_mcp_header_map(schema)
+
+    def stamp(self, item: Any) -> Any:
+        """The message with its headers."""
+        if not IS_V2:
+            return item
+        data = message_data(item)
+        method, params = data.get("method"), data.get("params")
+        if method == "initialize":
+            return item
+        params = params if isinstance(params, dict) else {}
+        meta = params.get("_meta")
+        declared = meta.get(_PROTOCOL_VERSION_KEY) if isinstance(meta, dict) else None
+        headers: dict[str, str] = {}
+        inbound: Any = import_module("mcp.shared.inbound")
+        if isinstance(declared, str) and isinstance(method, str):
+            headers[inbound.MCP_PROTOCOL_VERSION_HEADER] = declared
+            headers[inbound.MCP_METHOD_HEADER] = method
+            name = params.get(inbound.NAME_BEARING_METHODS.get(method, ""))
+            if isinstance(name, str):
+                headers[inbound.MCP_NAME_HEADER] = inbound.encode_header_value(name)
+            if method == "tools/call" and isinstance(name, str) and name in self._parameters:
+                arguments = params.get("arguments") or {}
+                headers |= inbound.mcp_param_headers(self._parameters[name], arguments)
+        elif self._negotiated is not None:
+            headers[inbound.MCP_PROTOCOL_VERSION_HEADER] = self._negotiated
+        message: Any = import_module("mcp.shared.message")
+        metadata = message.ClientMessageMetadata(headers=headers) if headers else None
+        return message.SessionMessage(item.message, metadata=metadata)

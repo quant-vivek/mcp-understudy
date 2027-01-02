@@ -16,6 +16,9 @@ commit, and then:
 - **`verify`** compares the live server with the file, and fails your build when it has changed in a
   way that can break you.
 
+To fill the file with real answers, **`capture`** saves the tool calls that your agent makes while it
+works with the real server.
+
 ![Terminal output of mcp-understudy verify. A table lists three breaking changes to the tool get_forecast (a lower maximum for days, a result that may now be null, and a tool that is no longer read-only), a warning with the old and new description, and two changes that are only info. The last line says FAILED, and the exit code is 1.](https://raw.githubusercontent.com/quant-vivek/mcp-understudy/main/docs/verify.png)
 
 An agent relies on more of a server than its URL: the parameters of each tool, the shape of the
@@ -272,7 +275,11 @@ calls:
 mcp-understudy record --seed seed.yaml python server.py
 ```
 
-**These calls really run**, and the responses are saved. Passwords, API keys and other common secrets
+Or let your agent make the calls: with
+[`mcp-understudy capture`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#saving-the-calls-of-your-agent)
+in front of the real server, each call of the agent is added to the contract.
+
+**The calls in a seed file really run**, and the responses are saved. Passwords, API keys and other common secrets
 are masked first. Masking can miss things, so check the file for private data before you commit it.
 See [seed files](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#seed-files) and
 [masking secrets](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#masking-secrets).
