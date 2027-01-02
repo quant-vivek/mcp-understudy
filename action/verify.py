@@ -86,12 +86,15 @@ def _command() -> list[str]:
     command = [str(Path(sys.executable).with_name("mcp-understudy")), "verify", "--json"]
     if contract := _input("contract"):
         command.append(f"--contract={contract}")
-    for name in ("strict", "replay"):
-        value = _input(name).lower()
-        if value not in ("true", "false", ""):
-            raise ValueError(f"the input '{name}' must be true or false")
-        if value == "true":
-            command.append(f"--{name}")
+    strict, replay = _input("strict").lower(), _input("replay").lower()
+    if strict not in ("true", "false", ""):
+        raise ValueError("the input 'strict' must be true or false")
+    if strict == "true":
+        command.append("--strict")
+    if replay not in ("true", "false", "all", ""):
+        raise ValueError("the input 'replay' must be true, false or all")
+    if replay in ("true", "all"):
+        command.append("--replay" if replay == "true" else "--replay-all")
     if threshold := _input("description_threshold"):
         command.append(f"--description-threshold={threshold}")
     command += [f"--header={line}" for line in _input("headers").splitlines() if line.strip()]
@@ -115,8 +118,9 @@ def _append(variable: str, text: str) -> None:
 def _summary(report: dict[str, Any], counts: str) -> str:
     changes = report["changes"]
     lines = [f"### MCP contract {_code(_input('contract'))}", ""]
+    skipped = _describe_skipped(report)
     if not changes:
-        return "\n".join([*lines, "No drift: the server matches the contract.", ""])
+        return "\n".join([*lines, "No drift: the server matches the contract.", *skipped, ""])
     lines += [
         f"**{'FAILED' if report['failed'] else 'PASSED'}**: {counts}",
         "",
@@ -142,7 +146,21 @@ def _summary(report: dict[str, Any], counts: str) -> str:
         notes.append(f"Not shown: {left_out}.")
     if notes:
         lines += ["", " ".join([*notes, "The JSON report lists all changes."])]
-    return "\n".join([*lines, ""])
+    return "\n".join([*lines, *skipped, ""])
+
+
+def _describe_skipped(report: dict[str, Any]) -> list[str]:
+    """Say which sample calls were not repeated, so that a pass is not taken for more than it is."""
+    replay = report.get("replay")  # Versions before 0.3.0 do not report it.
+    if not replay or not replay["skipped"]:
+        return []
+    names = list(dict.fromkeys(call["tool"] for call in replay["skipped"]))
+    shown = ", ".join([*names[:MAX_NAMES], *(["…"] if len(names) > MAX_NAMES else [])])
+    return [
+        "",
+        f"Replayed {replay['replayed']} of {replay['samples']} sample calls. These tools are not "
+        f"marked as read-only, so their calls were skipped: {_code(shown)}",
+    ]
 
 
 def _join_equal(changes: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:

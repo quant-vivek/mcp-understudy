@@ -165,6 +165,8 @@ mcp-understudy verify --env API_KEY npx -y some-mcp-server
 mcp-understudy verify --header "Authorization: Bearer $TOKEN" https://example.com/mcp
 ```
 
+There is no built-in OAuth login, so get a token in another way first if the server needs one.
+
 The contract contains neither these values nor the command or URL of the server. The
 [security policy](https://github.com/quant-vivek/mcp-understudy/blob/main/SECURITY.md) says what else to know, and how to report a vulnerability.
 
@@ -353,7 +355,8 @@ jobs:
 
 The step fails exactly when `verify` would, and the job summary shows the changes as a table. When a
 change is fine with you, record the server again and commit the new contract. The diff shows
-reviewers what they are agreeing to.
+reviewers what they are agreeing to. See
+[when to record again](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#when-to-record-again).
 
 **Pull requests:** GitHub does not pass these secrets to pull requests from forks or from Dependabot,
 so the token would be empty there and the check would fail. Add `pull_request:` if the server needs
@@ -389,7 +392,8 @@ contract. See [SDK versions](https://github.com/quant-vivek/mcp-understudy/blob/
 
 - `verify` compares what the server *declares*. It does not notice a tool that behaves differently
   behind the same declaration. [`--replay`](https://github.com/quant-vivek/mcp-understudy/blob/main/docs/reference.md#replaying-sample-calls) repeats the recorded calls
-  and compares the shape of the results, but not their values. Those calls really run.
+  to read-only tools and compares the shape of the results, but not their values. Those calls really
+  run.
 - Contracts do not hold the contents of resources or the messages of prompts. The mock returns marked
   placeholders for those, or an error with `--strict`.
 - A schema that is too unusual to compare in detail is reported as breaking when it changes. False
