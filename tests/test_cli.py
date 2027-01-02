@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -799,7 +800,8 @@ def test_record_with_rules_that_make_no_sense(
 def test_masking_options_need_a_seed_file(options: tuple[str, ...], tmp_path: Path) -> None:
     result = run("record", "-o", tmp_path / "contract.json", *options, *SERVER)
     assert result.exit_code == 2
-    assert "--seed" in result.stderr
+    # CI has colours, which start and end even within a word.
+    assert "--seed" in re.sub(r"\x1b\[[\d;]*m", "", result.stderr)
 
 
 def test_masking_options_after_the_server_give_a_warning(tmp_path: Path) -> None:
