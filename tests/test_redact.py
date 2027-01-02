@@ -446,7 +446,7 @@ def test_a_secret_in_the_name_of_a_field(fields: dict[str, Any]) -> None:
 
 
 def test_very_deep_nesting() -> None:
-    depth = 250  # About the most that a response can have.
+    depth = 80  # Pydantic allows 255 levels for a whole response, but on Windows only 100.
     value: Any = {"password": "x"}
     for _ in range(depth // 2):
         value = [{"a": value}]
