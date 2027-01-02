@@ -2,7 +2,7 @@
 
 The details behind the [README](../README.md).
 
-- [Record](#record), [seed files](#seed-files) and [masking secrets](#masking-secrets)
+- [Record](#record), [seed files](#seed-files), [saving the calls of your agent](#saving-the-calls-of-your-agent), [recording again](#recording-again) and [masking secrets](#masking-secrets)
 - [Mock](#mock), and [samples written by hand](#samples-written-by-hand)
 - [Verify](#verify), its [exit codes](#exit-codes), [the report](#reading-the-report) and [`--replay`](#replaying-sample-calls)
 - [What counts as drift](#what-counts-as-drift) and [changed descriptions](#changed-descriptions)
@@ -57,12 +57,67 @@ calls:
 - A call that gets no usable answer, such as a protocol error or a timeout, cannot be saved. `record`
   leaves it out, says so, saves everything else and exits with 1. You can
   [write such a sample by hand](#samples-written-by-hand).
-- Recording again without `--seed` drops the saved responses.
+- Recording again without `--seed` drops the saved responses, unless you add
+  [`--keep-samples`](#recording-again).
+
+### Saving the calls of your agent
+
+Instead of writing a seed file, let your agent make the calls. Record the server once, so that there
+is a contract. Then put `mcp-understudy capture` in front of the server in the configuration of your
+agent:
+
+```bash
+mcp-understudy record --output /path/to/search.drift.json npx -y some-mcp-server
+```
+
+```json
+{
+  "mcpServers": {
+    "search": {
+      "command": "mcp-understudy",
+      "args": [
+        "capture", "--output", "/path/to/search.drift.json", "--env", "API_KEY",
+        "npx", "-y", "some-mcp-server"
+      ],
+      "env": {"API_KEY": "..."}
+    }
+  }
+}
+```
+
+Use your agent as usual. It still talks to the real server, since every message is passed on as it
+is. Each tool call is added to the contract as soon as it has been answered.
+
+- **A call that the contract has already is not changed.** The first answer stays, and so do samples
+  that you wrote by hand. To save a newer answer, delete the sample first.
+- [Common secrets are masked](#masking-secrets) in the file, and not in what the agent gets. A call
+  with a secret in its arguments is not saved. The masking options are those of `record`.
+- Calls that change something are saved as well. Think of that before you replay a contract.
+- `capture` makes no calls of its own. It does not save calls that get no usable answer, or calls to
+  tools that the contract does not have.
+- The agent has to start `capture` by command. The server can be a command or a URL, with `--header`
+  and `--transport` as usual.
+- Use full paths, because agents often start servers in another folder. `capture` passes on only the
+  environment variables that you name with `--env`.
+- What it saves and leaves out goes to stderr, which most agents show in the log of the server.
+
+### Recording again
+
+`record` writes a new file. Add `--keep-samples` to keep the sample calls of the old one, whether they
+were captured, recorded or written by hand:
+
+```bash
+mcp-understudy record --keep-samples --output search.drift.json npx -y some-mcp-server
+```
+
+They are not run again, but masked like new ones, so repeat the masking options you used before.
+Calls in a `--seed` file replace the same ones in the contract. Samples of tools that the server no
+longer has are dropped, and `record` says so.
 
 ### Masking secrets
 
-`record --seed` masks common secrets in the responses before it writes the file, and says how many
-it found:
+`record` and `capture` mask common secrets in the responses before they write the file. `record` says
+how many it found:
 
 ```text
 Masked 3 value(s): password (2), GitHub token (1). Masking can miss secrets, so check the file before you share it.

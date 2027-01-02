@@ -7,6 +7,11 @@ The notable changes in each release. The format is based on
 
 ### Added
 
+- `capture` stands between your agent and the real server, and adds each tool call of the agent to the
+  contract. So you need no seed file. Calls that the contract has already are not changed. See
+  [saving the calls of your agent](docs/reference.md#saving-the-calls-of-your-agent).
+- `record --keep-samples` records what the server declares now, and keeps the sample calls that the
+  file has already.
 - `verify --json` says how many sample calls were replayed, and which were skipped.
 - The reference says when to record again, that there is no built-in OAuth login, and that a recorded
   call with an expired argument, such as a cursor, fails when it is replayed.

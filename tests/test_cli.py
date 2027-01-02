@@ -560,6 +560,66 @@ def test_json_says_what_was_replayed(mixed_samples: Path) -> None:
 # -- record ------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def sampled(tmp_path: Path) -> Path:
+    """A contract with a call to each of two tools, one of them changed by hand."""
+    seed, output = tmp_path / "seed.yaml", tmp_path / "sampled.json"
+    seed.write_text("calls:\n  - {tool: forecast, arguments: {city: Oslo}}\n  - {tool: fail}\n")
+    assert run("record", "-o", output, "--seed", seed, *SERVER).exit_code == 0
+    data = json.loads(output.read_text())
+    data["samples"][0] |= {"response": {"structuredContent": {"password": "x"}}, "delaySeconds": 9}
+    output.write_text(json.dumps(data))
+    return output
+
+
+def test_record_keeps_samples_without_running_them(sampled: Path) -> None:
+    before = load_contract(sampled).samples
+    result = run("record", "--keep-samples", "--no-redact", "-o", sampled, *SERVER)
+    assert result.exit_code == 0, result.output
+    assert load_contract(sampled).samples == before
+    assert "Dropped" not in result.output
+
+
+def test_record_masks_the_samples_it_keeps(sampled: Path) -> None:
+    result = run("record", "--keep-samples", "-o", sampled, *SERVER)
+    assert result.exit_code == 0, result.output
+    first, _ = load_contract(sampled).samples
+    assert first.response.structured_content == {"password": "[redacted]"}
+    assert first.delay_seconds == 9
+
+
+def test_seeded_calls_replace_the_samples_that_are_kept(sampled: Path, tmp_path: Path) -> None:
+    seed = tmp_path / "more.yaml"
+    seed.write_text(
+        "calls:\n  - {tool: forecast, arguments: {city: Bergen}}\n"
+        "  - {tool: forecast, arguments: {city: Oslo}}\n"
+    )
+    result = run("record", "--keep-samples", "--seed", seed, "-o", sampled, *SERVER)
+    assert result.exit_code == 0, result.output
+    oslo, failed, bergen = load_contract(sampled).samples
+    assert oslo.delay_seconds is None
+    assert oslo.response.structured_content is not None
+    assert (failed.tool, bergen.arguments) == ("fail", {"city": "Bergen"})
+
+
+def test_samples_of_tools_that_are_gone_are_dropped(sampled: Path, tmp_path: Path) -> None:
+    other = _write(tmp_path / "other.json", tool("fail"))
+    command = ("record", "--keep-samples", "-o", sampled, MCP_UNDERSTUDY, "mock", other)
+    result = run(*command)
+    assert result.exit_code == 0, result.output
+    assert [sample.tool for sample in load_contract(sampled).samples] == ["fail"]
+    assert "no longer has their tools: forecast" in result.output
+
+
+def test_a_file_that_cannot_be_read_is_not_overwritten(tmp_path: Path) -> None:
+    output = tmp_path / "broken.json"
+    output.write_text("{")
+    assert run("record", "--keep-samples", "-o", output, *SERVER).exit_code == 2
+    assert output.read_text() == "{"
+    missing = tmp_path / "missing.json"
+    assert run("record", "--keep-samples", "-o", missing, *SERVER).exit_code == 0
+
+
 def test_record_with_a_seed_file(tmp_path: Path) -> None:
     seed, output = tmp_path / "seed.yaml", tmp_path / "new" / "contract.json"
     seed.write_text(
